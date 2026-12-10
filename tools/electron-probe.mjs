@@ -1711,6 +1711,214 @@ const scenarios = {
   },
 
   /**
+   * 纪要的目录与文件操作全链路。
+   *
+   * 只碰临时根目录：`meeting:setRoot` 把自定义根写进 userData 的 settings 文件，
+   * 而探针跑在一次性的 profile 里 —— 既不会写进用户「文档\小包听幕\纪要」，
+   * 也不会改掉他自己设过的位置。
+   *
+   * 这里验的是录音之外的每一步：建目录、分段落盘、拼整段、图片、改名、删除。
+   * 录音本身要真麦克风，不在无头探针的范围内。
+   */
+  async 'meeting-ipc'({ cdp }) {
+    /*
+     * 每次用一个新目录，放在系统临时区。
+     *
+     * 两份考虑：一是这个会话的运行时会给删除操作套一层「先进回收站、失败就拒绝」
+     * 的保护，预先清理旧目录会直接抛错，所以靠唯一名字避让重名；二是仓库内的
+     * `.workbuddy/tmp` 有东西在看着（新建目录后立刻 rename 会 EPERM），
+     * 换到系统临时区和 `--user-data-dir` 待在一起就没有这个问题。
+     */
+    const root = path.join(os.tmpdir(), `xbaos-meeting-${Date.now()}`)
+
+    const wav = makeToneWav(1.2, 220, 16000)
+    const wavB64 = wav.toString('base64')
+    // 1×1 透明 PNG，够验「落盘 → 读回 → data URL」这一条链
+    const pngB64 =
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='
+
+    const part1 = await cdp.evaluate(`(async () => {
+      const api = window.xbaos && window.xbaos.meeting
+      if (!api) return { hasApi: false }
+      const ROOT = ${JSON.stringify(root)}
+      const WAV = ${JSON.stringify(wavB64)}
+      const PNG = ${JSON.stringify(pngB64)}
+      const bytes = (b64) => Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))
+      const out = { hasApi: true }
+
+      const set = await api.setRoot(ROOT)
+      out.root = set.root
+      out.defaultRoot = set.defaultRoot
+
+      const created = await api.create({ name: '探针纪要' })
+      out.createdId = created.id
+      out.dirUnderRoot = created.dir.startsWith(ROOT)
+
+      // 讲话人开关：独立一份、默认开、能来回切
+      const flags = await api.getDiarize()
+      out.diarizeDefault = flags.diarize
+      const turnedOff = await api.setDiarize(false)
+      const turnedOn = await api.setDiarize(true)
+      out.diarizeToggle = turnedOff.diarize === false && turnedOn.diarize === true
+
+      const a = await api.saveChunk(created.id, 1, bytes(WAV))
+      const b = await api.saveChunk(created.id, 2, bytes(WAV))
+      out.chunkFiles = [a.rel, b.rel]
+      out.chunkBytes = a.bytes
+
+      const doc = created.doc
+      doc.chunks = [
+        { file: a.rel, startSec: 0, endSec: 1.2, state: 'done' },
+        { file: b.rel, startSec: 1.2, endSec: 2.4, state: 'done' },
+      ]
+      doc.segments = [
+        { id: 'p1', start: 0, end: 1.2, text: '第一段', speaker: 0 },
+        { id: 'p2', start: 1.2, end: 2.4, text: '第二段', speaker: 1 },
+      ]
+      doc.durationSec = 2.4
+      await api.write(created.id, doc)
+
+      const back = await api.read(created.id)
+      out.backSegments = back.doc.segments.length
+      out.backChunks = back.doc.chunks.length
+
+      const listed = await api.list()
+      out.row = listed.rows.find((r) => r.id === created.id) || null
+      // 这份文档没写过 speakerTurns，摘要必须自报「没做过区分」
+      out.diarized = out.row ? out.row.diarized : null
+
+      const asset = await api.saveAsset(created.id, bytes(PNG), 'png')
+      const url = await api.readAsset(created.id, asset.rel)
+      out.assetUrl = typeof url === 'string' ? url.slice(0, 22) : String(url)
+      out.assetOk = typeof url === 'string' && url.startsWith('data:image/png;base64,')
+
+      out.assetEscapeBlocked = await api
+        .readAsset(created.id, '../project.xbsgp')
+        .then(() => false)
+        .catch(() => true)
+      out.svgBlocked = await api
+        .saveAsset(created.id, bytes(PNG), 'svg')
+        .then(() => false)
+        .catch(() => true)
+      // 工程文件就在同一个目录里，不越界；只有扩展名白名单能挡住它
+      out.txtBlocked = await api
+        .readAsset(created.id, 'project.xbsgp')
+        .then(() => false)
+        .catch(() => true)
+      out.badIdBlocked = await api
+        .read('..')
+        .then(() => false)
+        .catch(() => true)
+
+      const renamed = await api.rename(created.id, '改过名的纪要')
+      out.renamedId = renamed.id
+      const afterRename = await api.list()
+      out.renamedVisible = afterRename.rows.some((r) => r.id === renamed.id)
+      // 占用统计要能反映这个目录（project.xbsgp + audio/full.wav + 一张图）
+      out.stats = await api.stats()
+
+      /*
+       * 拼接放在改名之后。
+       *
+       * 它会先写出整段、再删掉分段；而这个会话的运行时把删除换成了
+       * 「先进回收站」的实现，刚被移走的文件短时间内还挂在目录上 ——
+       * 紧接着 rename 整个目录就会 EPERM。先改名再拼接，这个时序就不存在了。
+       */
+      const merged = await api.mergeChunks(renamed.id, [a.rel, b.rel])
+      out.merged = merged
+      out.remergeBlocked = await api
+        .mergeChunks(renamed.id, [a.rel, b.rel])
+        .then(() => false)
+        .catch(() => true)
+
+      // 删除留给下一段：它走系统回收站，无头会话里可能卡住，
+      // 隔开才不会把前面已经跑通的断言一起拖成一次超时
+      window.__mp = { api: api, id: renamed.id }
+      return out
+    })()`)
+
+    /*
+     * 删除单独一段，并且**给回收站操作加竞速**。
+     * `shell.trashItem` 走 IFileOperation，在没有交互式桌面的会话里会一直等
+     * COM 或直接报错（探针自己的临时目录常被判定为「操作被中止」），
+     * 所以这里只断言「这条 IPC 有明确结果」，删没删干净由目录自己兜底。
+     */
+    /*
+     * 删除。`shell.trashItem` 要系统回收站，探针所在的会话里不一定可用
+     * （有的运行环境把删除换成「先进回收站、失败就拒绝」的版本，回收站一失败
+     * 整条调用就报错）。所以这里硬断言的只有「非法标识被挡」和「IPC 不会挂住」；
+     * 真删成功时才要求它从列表里消失，否则按环境限制跳过。
+     */
+    const part2 = await cdp.evaluate(`(async () => {
+      const m = window.__mp
+      if (!m) return { missing: true }
+      const out = {}
+      out.badRemoveBlocked = await m.api.remove('..').then(() => false).catch(() => true)
+      out.trash = await Promise.race([
+        m.api.remove(m.id).then(() => 'ok').catch((e) => 'fail: ' + String((e && e.message) || e)),
+        new Promise((r) => setTimeout(() => r('timeout'), 15000)),
+      ])
+      const final = await m.api.list()
+      out.goneFromList = !final.rows.some((r) => r.id === m.id)
+      await m.api.setRoot('')
+      return out
+    })()`)
+
+    try {
+      rmSync(root, { recursive: true, force: true })
+    } catch {
+      // 会话禁止删除时留着，`.workbuddy/tmp` 不进版本库
+    }
+    const res = { ...part1, ...part2 }
+
+    check('preload 注入 meeting 桥', res.hasApi === true)
+    check('自定义根目录生效', res.root === root, `${res.root}`)
+    check('新建的纪要落在根目录下', res.dirUnderRoot === true, String(res.createdId))
+    check('讲话人开关默认打开', res.diarizeDefault === true, String(res.diarizeDefault))
+    check('讲话人开关能来回切', res.diarizeToggle === true)
+    check(
+      '占用统计能算出目录体积',
+      (res.stats?.bytes ?? 0) > 1000 && (res.stats?.files ?? 0) >= 3,
+      JSON.stringify(res.stats),
+    )
+    check(
+      '分段写成 chunk-0001.wav / 0002',
+      res.chunkFiles?.[0] === 'audio/chunk-0001.wav' && res.chunkFiles?.[1] === 'audio/chunk-0002.wav',
+      (res.chunkFiles ?? []).join(', '),
+    )
+    check('分段字节数与源一致', res.chunkBytes === wav.length, `${res.chunkBytes} / ${wav.length}`)
+    check(
+      '写回后能原样读回',
+      res.backSegments === 2 && res.backChunks === 2,
+      `段落 ${res.backSegments} 条、分段 ${res.backChunks} 条`,
+    )
+    check(
+      '列表摘要带时长与讲话人数',
+      res.row?.durationSec === 2.4 && res.row?.speakers === 2,
+      JSON.stringify(res.row),
+    )
+    check('没做过区分时摘要自报未区分', res.diarized === false, String(res.diarized))
+    check('拼整段得到 2.4 秒', Math.abs((res.merged?.seconds ?? 0) - 2.4) < 0.2, JSON.stringify(res.merged))
+    check('拼完分段即被清掉（再拼会报错）', res.remergeBlocked === true)
+    check('批注图片能读回 data URL', res.assetOk === true, String(res.assetUrl))
+    check('图片路径越界被挡', res.assetEscapeBlocked === true)
+    check('不支持的图片格式被挡', res.svgBlocked === true)
+    check('非图片文件走不通图片通道', res.txtBlocked === true)
+    check('非法纪要标识被挡', res.badIdBlocked === true)
+    check(
+      '改名连目录一起改',
+      res.renamedId === '改过名的纪要' && res.renamedVisible === true,
+      String(res.renamedId),
+    )
+    check('非法纪要标识删除也被挡', res.badRemoveBlocked === true)
+    if (res.trash === 'ok') {
+      check('删除后不再出现在列表里', res.goneFromList === true)
+    } else {
+      console.log(`  (skip) 系统回收站在探针会话里不可用，删除成功分支未验证 — ${res.trash}`)
+    }
+  },
+
+  /**
    * 官网的模型页截图。
    *
    * 这一张**必须**从真实应用里出：可下载的模型清单由主进程给

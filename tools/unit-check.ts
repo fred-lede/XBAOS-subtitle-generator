@@ -36,6 +36,7 @@ import {
 import { countIssues, visibleIssues, widthUnits } from '../src/utils/validate'
 import { applyLineWrap, breakIntoLines } from '../src/utils/lineWrap'
 import { applyTermFix, collectFixTerms, createTermFixer } from '../src/utils/termFix'
+import { isLikelyHallucination } from '../src/utils/hallucination'
 import {
   assignSpeakers,
   clearSpeaker,
@@ -43,6 +44,8 @@ import {
   isUserSpeakerName,
   listSpeakers,
   mergeSpeakerInto,
+  migrateSpeakerMapping,
+  normalizeSpeakerIndexes,
   nextSpeakerIndex,
   pickSampleRange,
   planSpeakerMapping,
@@ -51,6 +54,12 @@ import {
   speakerName,
 } from '../src/utils/speaker'
 import { buildWrapWords } from '../src/utils/wrapWords'
+import { isQuestion, punctuateCues } from '../src/utils/punct'
+import { deriveParagraphs, splitTextByRatios, type MeetingSegment } from '../src/utils/paragraphs'
+import { buildZip, crc32 } from '../src/utils/docx/zip'
+import { buildDocx } from '../src/utils/docx/docx'
+import { buildMeetingReport } from '../src/utils/docx/report'
+import { sniffImage } from '../src/utils/image'
 import { WRAP_DICT_RAW } from '../src/data/wrapDict'
 import {
   defaultProjectName,
@@ -4890,6 +4899,71 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
     kept.start === 1 && kept.end === 2 && kept.text === '原文' && kept.speaker === 0,
   )
 
+  /* ---- 重新区分之后，用户起过的称呼要跟着人走 */
+
+  const oldTurns = [span(0, 5, 0), span(5, 9, 1)]
+  const newTurns = [span(0, 3, 1), span(3, 9, 0)]
+  const migrated = migrateSpeakerMapping({ '0': '张工', '1': '李工' }, oldTurns, newTurns)
+  check(
+    '称呼按时间重叠迁到新编号',
+    migrated['1'] === '张工' && migrated['0'] === '李工',
+    `重排后应是 {1: 张工, 0: 李工}，实际 ${JSON.stringify(migrated)}`,
+  )
+  check(
+    '两个旧编号不会抢同一个新编号',
+    Object.keys(
+      migrateSpeakerMapping(
+        { '0': '甲', '1': '乙' },
+        [span(0, 2, 0), span(0, 2, 1)],
+        [span(0, 2, 0)],
+      ),
+    ).length === 1,
+    '重叠完全相同时只该有一个称呼落位，否则同一个编号会被写两次',
+  )
+  check(
+    '没有旧结果时原样返回',
+    JSON.stringify(migrateSpeakerMapping({ '0': '甲' }, [], [span(0, 2, 0)])) === JSON.stringify({ '0': '甲' }),
+    '第一次区分时没有旧 spans，不该把已有称呼清空',
+  )
+
+  /* ---- 非语音段的幻觉：没有语音可听时模型会自己编 */
+  check('括号标注整段丢掉', isLikelyHallucination('(音乐)', 'zh'))
+  check('方括号标注也丢', isLikelyHallucination('[Applause]', 'zh'))
+  check('括号后面跟标点也算', isLikelyHallucination('(字幕制作:贝尔)。', 'zh'))
+  check('只有标点的丢掉', isLikelyHallucination('。。。', 'zh'))
+  check('整段假名占多数丢掉（中文场景）', isLikelyHallucination('ご視聴ありがとうございました', 'zh'))
+  check('中文正常句子保留', !isLikelyHallucination('今天讨论三件事。', 'zh'))
+  check('中英混排保留', !isLikelyHallucination('我们用 AI 模型跑了一遍', 'zh'))
+  check(
+    '语言选自动时不按假名丢',
+    !isLikelyHallucination('ご視聴ありがとうございました', 'auto'),
+    '录日语会议时这一条会把正文删光',
+  )
+  check(
+    '句中的括号不影响正文',
+    !isLikelyHallucination('这个方案（含排期）要再看', 'zh'),
+    '只该丢「整段就是一对括号」的那种',
+  )
+
+  // 引擎编号不保证从 0 起：实测单人录音返回的是 1，直接拼会变成「讲话人 2」
+  const renorm = normalizeSpeakerIndexes(
+    [
+      { start: 0, end: 2, speaker: 1 },
+      { start: 2, end: 4, speaker: 3 },
+    ],
+    [span(0, 2, 1), span(2, 4, 3)],
+  )
+  check(
+    '编号压成 0 起且连续',
+    renorm.segments[0].speaker === 0 && renorm.segments[1].speaker === 1,
+    JSON.stringify(renorm.segments.map((s) => s.speaker)),
+  )
+  check(
+    '段落与 turns 的编号一起改',
+    renorm.turns[0].speaker === 0 && renorm.turns[1].speaker === 1,
+    JSON.stringify(renorm.turns.map((s) => s.speaker)),
+  )
+
   // 单人音频：整段只有一个编号，不该被拆成多人
   const single = assignSpeakers(
     [seg(0, 3, '甲'), seg(3, 6, '乙'), seg(6, 9, '丙')],
@@ -7285,6 +7359,311 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
     '快捷键一览里有方向键这一条',
     /keys: \['←', '→'\]/.test(readSource('src/views/SettingsView.vue')),
     '能用的快捷键没写进一览，用户只能自己试出来',
+  )
+
+  /* ---- 多选与工具作用范围（2026-11-25） ---- */
+  const tableSrc = readSource('src/components/SubtitleTable.vue')
+  check(
+    '文字格上的修饰键点击改为选中',
+    /function onCellClick\(event: MouseEvent, id: string, slot: string\)/.test(tableSrc) &&
+      /if \(event\.shiftKey \|\| event\.ctrlKey \|\| event\.metaKey\)[\s\S]{0,120}onRowClick\(event, id\)/.test(
+        tableSrc,
+      ) &&
+      !/@click\.stop="beginEdit\(/.test(tableSrc),
+    '文本格把点击整个吃掉去进编辑，用户按 Windows 的习惯 Shift 点正文永远拼不出区间',
+  )
+  check(
+    '区间选择按整份拼接视图取下标',
+    /function select\(id: string, mode: 'replace' \| 'toggle' \| 'range' = 'replace', allIds: string\[\] = \[\]\)/.test(
+      readSource('src/stores/editor.ts'),
+    ) && /editor\.select\(id, mode, allIds\.value\)/.test(tableSrc),
+    '按单文件取下标时，区间会在子项目边界处断掉',
+  )
+
+  const toolSrc = readSource('src/components/ToolPanel.vue')
+  check(
+    '工具按选中项生效',
+    /const scope = computed<\{ ids: Set<string> \| null; label: string \}>/.test(toolSrc) &&
+      /function inScope\(id: string\): boolean/.test(toolSrc) &&
+      (toolSrc.match(/inScope\(/g) ?? []).length >= 5,
+    '一律改整份字幕时，用户选了一批再点工具，改的却是不相干的那些',
+  )
+  check(
+    '工具执行后选中改动的条目',
+    /function runTool\(label: string, mutate: \(\) => void\): boolean/.test(toolSrc) &&
+      /const touched = file\.segments\.filter\(\(s\) => before\.get\(s\.id\) !== stamp\(s\)\)/.test(
+        toolSrc,
+      ) &&
+      /editor\.setSelection\(touched\)/.test(toolSrc),
+    '改完只弹一句提示，用户还得自己在表里找改了哪几行',
+  )
+
+  const projStoreSrc = readSource('src/stores/project.ts')
+  const reorderDraftsBody =
+    (projStoreSrc.match(/function reorderDrafts\(from: number, to: number\): void \{[\s\S]*?\n  \}/) ??
+      [''])[0]
+  check(
+    '项目条可拖动排序',
+    reorderDraftsBody.length > 0 &&
+      /function onDraftDragStart\(event: DragEvent, id: string\)/.test(treeSrc) &&
+      /function barDropClass\(row: Row, index: number, total: number\)/.test(treeSrc),
+    '侧栏项目的上下顺序只能靠关闭再打开来调，等于没有',
+  )
+  check(
+    '项目排序不落盘、不置脏',
+    reorderDraftsBody.includes('drafts.value') && !reorderDraftsBody.includes('markDirty'),
+    '纯展示顺序一置脏，关项目时就会冒出「要不要保存」',
+  )
+}
+
+/* ------------------------------------------------ 实时纪要：标点 / 段落 / Word */
+
+{
+  const readText = (rel: string): string => readFileSync(new URL(`../${rel}`, import.meta.url), 'utf8')
+
+  /* ---- 标点层 */
+  const cues = punctuateCues([
+    { start: 0, end: 2, text: '今天讨论三件事' },
+    { start: 3.2, end: 5, text: '第一是预算' },
+  ])
+  check('长静音断句加句号', cues[0].text.endsWith('。'), cues[0].text)
+  check('最后一条也收句', cues[1].text.endsWith('。'), cues[1].text)
+  check(
+    '标点幂等（重复跑不叠标点）',
+    JSON.stringify(punctuateCues(cues)) === JSON.stringify(cues),
+    '第二次跑又加一遍，会变成「。。」',
+  )
+
+  const comma = punctuateCues([
+    { start: 0, end: 2, text: '这个方案还要再看一下' },
+    { start: 2.3, end: 4, text: '不过方向是对的' },
+  ])
+  check('短停顿只加逗号', comma[0].text.endsWith('，'), comma[0].text)
+
+  const question = punctuateCues([{ start: 0, end: 2, text: '预算怎么算' }])
+  check('疑问句收问号', question[0].text.endsWith('？'), question[0].text)
+  check('问句判据：尾字吗', isQuestion('这样可以吗'))
+  check('问句判据：段首疑问词', isQuestion('为什么这个数字变了'))
+
+  const connector = punctuateCues([
+    { start: 0, end: 8, text: '我们今天主要讨论三件事情第一是预算第二是排期第三是上线范围所以要先定下来' },
+    { start: 8.1, end: 10, text: '然后再分工' },
+  ])
+  check('长句在连接词前补逗号', connector[0].text.includes('，所以'), connector[0].text)
+  check(
+    '补逗号也幂等',
+    punctuateCues(connector)[0].text === connector[0].text,
+    '第二次跑又插一个逗号',
+  )
+  const ascii = punctuateCues([
+    { start: 0, end: 8, text: '这次用的是OpenAI但是接口换过一次所以结果有差别需要重新对齐一遍' },
+    { start: 8.1, end: 10, text: '确认之后再说' },
+  ])
+  check('不在英文单词中间插标点', !ascii[0].text.includes('Open，AI'), ascii[0].text)
+
+  // whisper 对中文经常直接给繁体（实测「字幕製作」），纪要正文要能直接读
+  const traditional = punctuateCues([{ start: 0, end: 2, text: '這個方案還要再看' }])
+  check('正文里的繁体转成简体', traditional[0].text === '这个方案还要再看。', traditional[0].text)
+  check(
+    '繁转简也幂等',
+    punctuateCues(traditional)[0].text === traditional[0].text,
+    '第二次跑文本又变了',
+  )
+
+  /* ---- 段落派生 */
+  const sameSpeaker: MeetingSegment[] = [
+    { id: 'a', start: 0, end: 2, text: '第一句。', speaker: 0 },
+    { id: 'b', start: 2.1, end: 4, text: '第二句。', speaker: 0 },
+    { id: 'c', start: 4.2, end: 6, text: '换人了。', speaker: 1 },
+  ]
+  const merged = deriveParagraphs(sameSpeaker, [], 90)
+  check(
+    '同一人短间隔并成一段',
+    merged.length === 2 && merged[0].segmentIds.length === 2,
+    `段落 ${merged.length}`,
+  )
+  check(
+    '段落派生是纯函数（同输入同输出）',
+    JSON.stringify(deriveParagraphs(sameSpeaker, [], 90)) === JSON.stringify(merged),
+    '同样的输入两次跑出不同结果，批注锚点会漂',
+  )
+
+  const spans = [
+    { start: 0, end: 2, speaker: 0 },
+    { start: 2, end: 5, speaker: 1 },
+  ]
+  const crossing: MeetingSegment[] = [
+    { id: 'x', start: 0, end: 5, text: '前半段内容后半段内容', speaker: 0 },
+  ]
+  const cut = deriveParagraphs(crossing, spans, 90)
+  check(
+    '跨人的 cue 按换人时刻切开',
+    cut.length === 2 && cut[0].text.length + cut[1].text.length === crossing[0].text.length,
+    `切出 ${cut.length} 段，字数 ${cut.map((p) => p.text.length).join('+')}`,
+  )
+
+  const edited: MeetingSegment[] = [
+    { id: 'e', start: 0, end: 5, text: '用户改过的一整段', speaker: 0, edited: true },
+  ]
+  check('改过字的段落不再被切开', deriveParagraphs(edited, spans, 90).length === 1)
+
+  const chunked = Array.from({ length: 6 }, (_, i) => ({
+    id: `m${i}`,
+    start: i,
+    end: i + 0.9,
+    text: '一二三四五六七八九十',
+    speaker: 0,
+  }))
+  check(
+    '超过段落字数上限就断段',
+    deriveParagraphs(chunked, [], 30).length === 2,
+    `得到 ${deriveParagraphs(chunked, [], 30).length} 段`,
+  )
+  check('按比例切文本不丢字', splitTextByRatios('1234567890', [1, 1, 1]).join('') === '1234567890')
+
+  /* ---- ZIP 与 Word */
+  check('CRC32 与标准值一致', crc32(new TextEncoder().encode('123456789')) === 0xcbf43926)
+  const zip = buildZip([{ name: 'a.txt', data: new TextEncoder().encode('hello') }])
+  const zipView = new DataView(zip.buffer, zip.byteOffset, zip.byteLength)
+  check('ZIP 本地头正确', zipView.getUint32(0, true) === 0x04034b50)
+  check('ZIP 结束记录条数为 1', zipView.getUint16(zip.length - 22 + 10, true) === 1)
+
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2, 3, 4])
+  const docx = buildDocx(
+    [
+      { kind: 'title', text: '周会' },
+      { kind: 'para', time: '00:12', speaker: '主持', text: '讨论预算。' },
+      { kind: 'note', text: '要核一遍', images: ['img1'] },
+    ],
+    [{ id: 'img1', name: 'note-1.png', ext: 'png', bytes: png, widthPx: 640, heightPx: 360 }],
+  )
+  const docxText = new TextDecoder().decode(docx)
+  check('docx 里有 document.xml', docxText.includes('word/document.xml'))
+  check('docx 正文含中文', docxText.includes('讨论预算。'))
+  check('docx 登记了 png 扩展名', docxText.includes('Extension="png"'))
+  check('docx 有图片关系', docxText.includes('rIdImg1'))
+  check('docx 里图片落在 media 目录', docxText.includes('word/media/note-1.png'))
+
+  const report = new TextDecoder().decode(
+    buildMeetingReport({
+      name: '周会',
+      recordedAt: Date.now(),
+      durationSec: 120,
+      paragraphs: merged,
+      notes: [{ seq: 1, at: 0.2, text: '记一笔', images: [] }],
+      speakerName: (i) => `讲话人 ${i + 1}`,
+      media: [],
+    }),
+  )
+  check('报告段头带时间与讲话人', report.includes('讲话人 1') && report.includes('00:00'))
+  check('报告里批注跟在段落之后', report.indexOf('记一笔') > report.indexOf('第一句。'))
+
+  /* ---- 图片格式判定 */
+  check('PNG 魔数识别', sniffImage(new Uint8Array([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10]))?.ext === 'png')
+  check(
+    'SVG 不收（可内嵌脚本）',
+    sniffImage(new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg">')) === null,
+  )
+
+  /* ---- 主进程与状态层的硬约束 */
+  const meetingSrc = readText('electron/meeting.js')
+  check('纪要默认落在文档目录', meetingSrc.includes("app.getPath('documents')"))
+  check('删除纪要走系统回收站', meetingSrc.includes('shell.trashItem'))
+  const mergeBody = meetingSrc.slice(meetingSrc.indexOf('export async function mergeChunks'))
+  check(
+    '先拼接成功再删分段',
+    mergeBody.indexOf('concatWav') > 0 && mergeBody.indexOf('concatWav') < mergeBody.indexOf('fs.unlink'),
+    '顺序反了，拼接一失败整场录音就没了',
+  )
+  check(
+    '工程写入是原子的',
+    meetingSrc.includes('.tmp-') && meetingSrc.includes('await fs.rename(tmp, target)'),
+    '直接写目标文件，断电会留下半个 JSON',
+  )
+  check(
+    '目录名挡掉了路径穿越',
+    meetingSrc.includes("name !== path.basename(name)"),
+    '把 ../ 当项目 id 就能写到根目录之外',
+  )
+
+  const meetingStore = readText('src/stores/meeting.ts')
+  check('录音前先确认模型可用', /if \(!\(await ensureModel\(\)\)\) return false/.test(meetingStore))
+  check('暂停连时间一起停', meetingStore.includes('ctx.suspend()'))
+  check(
+    '录音中锁住段落编辑',
+    /return phase\.value === 'idle' && d\.state === 'closed'/.test(meetingStore),
+    '录音还没定稿就允许改字，重分段时会把改动拆散',
+  )
+  check(
+    '区分做完之前不对外报讲话人编号',
+    meetingStore.includes('const speakersSettled') &&
+      readText('src/components/note/NoteWorkbench.vue').includes('meeting.speakersSettled'),
+    '拿占位的 speaker 0 拼成「讲话人 1」，看起来像这场会只有一个人说话',
+  )
+  check(
+    '列表摘要区分「有没有做过区分」',
+    readText('electron/meeting.js').includes('diarized') &&
+      readText('src/components/note/NoteList.vue').includes('row.diarized'),
+    '没做过区分时 speakers 恒为 1，照它报人数等于说这场会只有一个人说话',
+  )
+  check(
+    '纪要有自己的讲话人开关，默认开',
+    meetingSrc.includes('settings.diarize !== false') &&
+      meetingStore.includes('diarizeOn') &&
+      !/if \(settings\.speakerDiarization && d\.audio\)/.test(meetingStore),
+    '复用字幕页那个默认关闭的开关，录完一场会才发现全场只有一个「讲话人 1」',
+  )
+  check(
+    '批注用笔图标进编辑，不只有双击',
+    readText('src/components/note/NoteWorkbench.vue').includes("name=\"pencil\""),
+    '双击是隐藏手势，卡片上得有一个看得见的入口',
+  )
+  check(
+    '纪要识别走自己那份语言设置',
+    meetingStore.includes('language: language.value') &&
+      !meetingStore.includes('language: settings.language'),
+    '跟着字幕页走，用户一改字幕语言纪要就跟着变；分段识别又让自动检测很不稳',
+  )
+  check(
+    '录音中可以换音源且不动处理管线',
+    meetingStore.includes('async function switchSource') &&
+      meetingStore.includes('mixerNode') &&
+      !/async function switchSource[\s\S]{0,400}createScriptProcessor/.test(meetingStore),
+    '换一次音源就重建上下文，时间轴会断、正在说的那句会被切成两段',
+  )
+  check(
+    '收尾顺序：拼接 → 标点 → 分离',
+    meetingStore.indexOf('api.mergeChunks') > 0 &&
+      meetingStore.indexOf('punctuateCues(d.segments)') > meetingStore.indexOf('api.mergeChunks') &&
+      meetingStore.indexOf('engine.diarize') > meetingStore.indexOf('punctuateCues(d.segments)'),
+    '先分离后拼接时，分离拿到的是不完整的音频',
+  )
+  check(
+    '分段长到 90 秒强制落盘',
+    meetingStore.includes('MAX_CHUNK_SEC') && /totalSec >= MAX_CHUNK_SEC/.test(meetingStore),
+    '连说不停就永远不落盘，崩溃时全丢',
+  )
+
+  const sidebarSrc = readText('src/components/AppSidebar.vue')
+  check('侧栏有实时纪要入口', sidebarSrc.includes("key: 'notes'"))
+  check(
+    'beta 标签放在标签容器内（收起时跟着一起收）',
+    /<span class="sidebar__label">[\s\S]*?sidebar__beta/.test(sidebarSrc) &&
+      !/\.sidebar__beta \{[^}]*position: absolute/.test(sidebarSrc),
+    '标签必须跟着文字走：绝对定位到按钮上就压不住「底边与文字齐平」这条',
+  )
+  const workbenchSrc = readText('src/components/note/NoteWorkbench.vue')
+  check(
+    '批注与图片按钮常显',
+    /\.mrow__tools \{[\s\S]{0,400}opacity: 0\.55/.test(workbenchSrc),
+    '悬停才出现，第一次用的人找不到',
+  )
+  check(
+    '历史态锚段首、录音中锚播放头',
+    /function anchorOf\(p: Paragraph\): number \{\s*return meeting\.isRecording \? meeting\.elapsed : p\.start/.test(
+      workbenchSrc,
+    ),
+    '录音中取段首会锚到几分钟前的那句话上',
   )
 }
 
