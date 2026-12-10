@@ -215,12 +215,16 @@ target_include_directories(xbaos-engine PRIVATE
 
 target_link_libraries(xbaos-engine PRIVATE whisper)
 
-# AAC / MP4 走 Windows 自带的 Media Foundation 解码器。
-# 这几个库都是系统组件（Win10/11 自带 DLL），不随包分发，也不需要付费扩展；
-# 本仓库里没有一行 AAC 解码代码，实现与分发者都是微软 —— 这是许可边界所在，
+# AAC / MP4 走系统自带的解码器。
+# Windows 是 Media Foundation（mfplat / mfreadwrite 等系统 DLL），macOS 是 AudioToolbox 框架，
+# 都是系统组件，不随包分发，也不需要付费扩展；
+# 本仓库里没有一行 AAC 解码代码，实现与分发者都是系统厂商 —— 这是许可边界所在，
 # 详见 src/decoders/mfdec.cpp 顶部。
 if(WIN32)
     target_link_libraries(xbaos-engine PRIVATE mfplat mfreadwrite mfuuid ole32 shlwapi shell32)
+endif()
+if(APPLE)
+    target_link_libraries(xbaos-engine PRIVATE "-framework AudioToolbox")
 endif()
 
 if(XBAOS_HAS_OPUS)

@@ -2797,6 +2797,15 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
     '少了这一步，m4a / mp4 / aac 只是「出现在格式表里」，导入时会报无法识别的音频格式',
   )
   check(
+    'macOS 有系统解码分支（AudioToolbox），否则引擎链接直接失败',
+    /#elif defined\(__APPLE__\)/.test(readSource('engine/src/decoders/mfdec.cpp')) &&
+      /AudioFileOpenWithCallbacks/.test(readSource('engine/src/decoders/mfdec.cpp')) &&
+      /AudioConverterFillComplexBuffer/.test(readSource('engine/src/decoders/mfdec.cpp')) &&
+      /-framework AudioToolbox/.test(readSource('engine/CMakeLists.txt')),
+    'audio.hpp / decodecli.hpp 无条件调用 decodeMediaFoundation；Windows 分支被 #if _WIN32 挡住，' +
+      'macOS 没有对应分支时符号只在 Windows 存在，Mac 链接报 undefined symbol',
+  )
+  check(
     'MP4 与 ADTS 的魔数判别各归各位',
     /isMp4/.test(readSource('engine/src/audio.hpp')) &&
       /isAdts/.test(readSource('engine/src/audio.hpp')) &&

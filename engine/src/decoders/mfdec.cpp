@@ -1,10 +1,11 @@
-// AAC / MP4 解码 —— 调用 Windows 自带的 Media Foundation 解码器。
+// AAC / MP4 解码 —— 调用系统自带的解码器（Windows Media Foundation / macOS AudioToolbox）。
 //
 // 为什么是「调系统」而不是「自带实现」：
 //   AAC 的实现一旦编进本仓库的任何二进制，本软件就成了「制造 AAC 产品」的实施者，
-//   需要自行取得 Via LA 的专利许可。调用 mfplat.dll / mfreadwrite.dll 里的解码器，
-//   实现者与分发者都是微软，本软件只做「容器 → PCM」的搬运。
-//   所以这个文件里**没有一行 AAC 解码算法**：所有分量都由系统 MFT 产生。
+//   需要自行取得 Via LA 的专利许可。调用 mfplat.dll / mfreadwrite.dll（Windows）或
+//   AudioToolbox 框架（macOS）里的解码器，实现者与分发者都是系统厂商，
+//   本软件只做「容器 → PCM」的搬运。
+//   所以这个文件里**没有一行 AAC 解码算法**：所有分量都由系统解码器产生。
 //
 // 支持的输入由系统解码器决定，不由我们决定：
 //   · MP4 / M4A / M4B（ISO BMFF）、裸 ADTS（.aac）、LOAS / LATM
@@ -370,4 +371,245 @@ bool decodeMediaFoundation(const uint8_t *data, size_t size, DecodedAudio &out,
 
 } // namespace xdec
 
-#endif // _WIN32
+#elif defined(__APPLE__)
+
+// macOS 侧对应物：系统自带的 AudioToolbox 读取与解码栈（AudioFile + AudioConverter）。
+// 许可边界与 Windows 分支同一条：本文件没有任何 AAC 解码算法，实现与分发者是苹果。
+//
+// 为什么走底层包读：引擎的既有约定是「解码器只吃内存字节」（见 decoders.hpp 顶部），
+// 而 macOS 的 ExtAudioFile 只有 URL 入口（实测 data: URL 报 -43，仅收 file:），
+// 落盘临时文件则违背约定还要多付一遍 IO。所以用 AudioFileOpenWithCallbacks 把内存
+// 包成文件、AudioFileReadPacketData 按包读压缩数据、交 AudioConverter 出 float32 ——
+// 这是苹果文档认可的「从内存解压缩音频」路线：解封装与解码全部由系统组件完成。
+//
+// 系统 AudioFile 认的容器：ISO BMFF（mp4 / m4a / m4b / mov）、QuickTime、裸 ADTS、
+// MP3、FLAC、AIFF、WAV、CAF —— 编码侧覆盖 AAC-LC、HE-AAC、ALAC、AC-3 / E-AC-3 等，
+// 由系统组件自己协商，这里不做分支。
+//
+// 唯一明确不覆盖的是 EBML（mkv / webm）：苹果框架里没有 matroska 解封装器。
+// audio.hpp 把 EBML 也送进这条系统解码路，所以在报错文案里按魔数点名，
+// 并给出确定可行的出路（转 WAV / MP3，引擎自带解码器处理，与系统装了什么无关）。
+
+#include <AudioToolbox/AudioFile.h>
+#include <AudioToolbox/AudioConverter.h>
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+namespace xdec {
+namespace {
+
+/** 把内存包成 AudioFile 的读回调。回调按任意位置读（容器索引会回头 seek），
+ *  所以只提供 read + getSize，写与 setSize 传 null 即可。 */
+struct MemFile {
+    const uint8_t *data;
+    SInt64 size;
+};
+
+OSStatus memRead(void *ctx, SInt64 pos, UInt32 requestCount, void *buffer, UInt32 *actualCount) {
+    auto *f = static_cast<MemFile *>(ctx);
+    if (pos < 0 || pos > f->size) return kAudioFileUnspecifiedError;
+    const SInt64 avail = f->size - pos;
+    const UInt32 got = requestCount < static_cast<UInt32>(avail)
+                           ? requestCount
+                           : static_cast<UInt32>(avail);
+    if (got) std::memcpy(buffer, f->data + pos, got);
+    *actualCount = got;
+    return noErr;
+}
+
+SInt64 memGetSize(void *ctx) { return static_cast<MemFile *>(ctx)->size; }
+
+/** mFormatID → 编码名，失败文案里先告诉用户「这条音轨是什么」（同 Windows 分支 codecLabel）。 */
+const char *codecLabelOSType(AudioFormatID id) {
+    switch (id) {
+    case kAudioFormatMPEG4AAC: return "AAC";
+    case kAudioFormatAC3: return "AC-3";
+    case kAudioFormatEnhancedAC3: return "E-AC-3";
+    case kAudioFormatAppleLossless: return "ALAC";
+    case kAudioFormatMPEGLayer3: return "MP3";
+    case kAudioFormatFLAC: return "FLAC";
+    case kAudioFormatLinearPCM: return "PCM";
+    case kAudioFormatOpus: return "Opus";
+    default: return nullptr;
+    }
+}
+
+std::string trackText(AudioFormatID id) {
+    const char *name = codecLabelOSType(id);
+    return name ? std::string("这条音轨的编码是 ") + name + "。" : std::string();
+}
+
+/*
+ * AudioConverter 的供给侧：一次从 AudioFile 读一批压缩包，按描述符喂给转换器。
+ *
+ * 包大小是变长的（AAC 一包一帧 = 1024 采样），批缓冲按最坏包长预留；
+ * 读包报「缓冲不够」时把批次折半重试 —— 比先查 kAudioFilePropertyPacketRangeByteCountUpperBound
+ * 少一次组件往返，也兼容不提供该属性的组件。
+ */
+struct ConverterFeed {
+    AudioFileID file = 0;
+    SInt64 nextPacket = 0;
+    std::vector<AudioStreamPacketDescription> descs; // 一批的描述符，偏移相对 raw 起点
+    std::vector<uint8_t> raw;                        // 一批的压缩字节
+    UInt32 chunkPackets = 0;                         // 本批有效包数
+    UInt32 chunkBytes = 0;                           // 本批有效字节数
+    UInt32 cursor = 0;                               // 已喂出去的包数
+    OSStatus err = noErr;                            // 读包失败的原因，供上层报错
+};
+
+constexpr UInt32 kFeedPackets = 1024;           // 一批的包数上限（AAC @1024 采样 ≈ 24 秒）
+constexpr UInt32 kFeedCapBytes = kFeedPackets * 2048; // 最坏 AAC 包长 2048 字节留的余量
+
+bool refillFeed(ConverterFeed &feed) {
+    UInt32 want = kFeedPackets;
+    for (;;) {
+        UInt32 packets = want;
+        UInt32 bytes = kFeedCapBytes;
+        const OSStatus st = ::AudioFileReadPacketData(feed.file, true, &bytes, feed.descs.data(),
+                                                      feed.nextPacket, &packets, feed.raw.data());
+        if (st == noErr) {
+            feed.cursor = 0;
+            feed.chunkPackets = packets;
+            feed.chunkBytes = bytes;
+            feed.nextPacket += packets;
+            return packets > 0; // 零包即文件读完
+        }
+        if (want <= 1) {
+            feed.err = st;
+            return false;
+        }
+        want = want > 16 ? want / 2 : 1;
+    }
+}
+
+OSStatus feedToConverter(AudioConverterRef, UInt32 *ioNumberDataPackets, AudioBufferList *ioData,
+                         AudioStreamPacketDescription **outDataPacketDescription, void *ctx) {
+    auto &feed = *static_cast<ConverterFeed *>(ctx);
+    if (feed.cursor >= feed.chunkPackets && !refillFeed(feed)) {
+        *ioNumberDataPackets = 0; // 文件读完或读包失败（err 已记）；转换器随即出零帧收尾
+        return 0;
+    }
+    const UInt32 avail = feed.chunkPackets - feed.cursor;
+    const UInt32 n = *ioNumberDataPackets < avail ? *ioNumberDataPackets : avail;
+    ioData->mNumberBuffers = 1;
+    ioData->mBuffers[0].mData = feed.raw.data();
+    ioData->mBuffers[0].mDataByteSize = feed.chunkBytes;
+    ioData->mBuffers[0].mNumberChannels = 1;
+    if (outDataPacketDescription) *outDataPacketDescription = feed.descs.data() + feed.cursor;
+    feed.cursor += n;
+    *ioNumberDataPackets = n;
+    return 0;
+}
+
+} // namespace
+
+bool decodeMediaFoundation(const uint8_t *data, size_t size, DecodedAudio &out,
+                           std::string &err) {
+    if (!data || size == 0) {
+        err = "文件为空";
+        return false;
+    }
+    // EBML 魔数点名：AudioFileOpenWithCallbacks 对 mkv 只会给一个笼统的「容器不认识」
+    if (size >= 4 && std::memcmp(data, "\x1A\x45\xDF\xA3", 4) == 0) {
+        err = "macOS 没有 MKV / WebM 容器的系统解码器。可以转成 WAV 或 MP3 后再导入。";
+        return false;
+    }
+
+    MemFile mem{data, static_cast<SInt64>(size)};
+    AudioFileID file = 0;
+    OSStatus st = ::AudioFileOpenWithCallbacks(&mem, memRead, nullptr, memGetSize, nullptr,
+                                               /*fileTypeHint*/ 0, &file);
+    if (st != noErr) {
+        err = "macOS 系统无法解析这个文件的容器。";
+        return false;
+    }
+
+    // 文件侧格式：报错文案要报编码；输出侧要 float32 交错、原生采样率不重采样
+    //（降到 16k 与混音由 audio.hpp 的 finishAudio() 统一负责，同 Windows 分支）
+    AudioStreamBasicDescription fileAsbd{};
+    UInt32 asbdSize = sizeof(fileAsbd);
+    if (::AudioFileGetProperty(file, kAudioFilePropertyDataFormat, &asbdSize, &fileAsbd) != noErr ||
+        fileAsbd.mChannelsPerFrame == 0 || fileAsbd.mSampleRate <= 0) {
+        ::AudioFileClose(file);
+        err = "读不到解码输出的格式信息";
+        return false;
+    }
+
+    AudioStreamBasicDescription clientAsbd{};
+    clientAsbd.mSampleRate = fileAsbd.mSampleRate;
+    clientAsbd.mFormatID = kAudioFormatLinearPCM;
+    clientAsbd.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    clientAsbd.mFramesPerPacket = 1;
+    clientAsbd.mChannelsPerFrame = fileAsbd.mChannelsPerFrame;
+    clientAsbd.mBitsPerChannel = 32;
+    clientAsbd.mBytesPerFrame = 4 * clientAsbd.mChannelsPerFrame;
+    clientAsbd.mBytesPerPacket = clientAsbd.mBytesPerFrame;
+    clientAsbd.mReserved = 0;
+
+    // 协商失败最常见的原因是这条音轨的编码系统没有解码器（比如 HE-AAC 之外的冷门格式）
+    AudioConverterRef converter = nullptr;
+    st = ::AudioConverterNew(&fileAsbd, &clientAsbd, &converter);
+    if (st != noErr || !converter) {
+        err = "macOS 没有这条音轨的解码器。" + trackText(fileAsbd.mFormatID) +
+              "可以转成 WAV 或 MP3 后再导入。";
+        ::AudioFileClose(file);
+        return false;
+    }
+
+    ConverterFeed feed;
+    feed.file = file;
+    feed.descs.resize(kFeedPackets);
+    feed.raw.resize(kFeedCapBytes);
+
+    std::vector<float> interleaved;
+    std::vector<float> chunk(4096 * clientAsbd.mChannelsPerFrame);
+    for (;;) {
+        AudioBufferList abl{};
+        abl.mNumberBuffers = 1;
+        abl.mBuffers[0].mNumberChannels = clientAsbd.mChannelsPerFrame;
+        abl.mBuffers[0].mData = chunk.data();
+        abl.mBuffers[0].mDataByteSize = static_cast<UInt32>(chunk.size() * sizeof(float));
+        UInt32 frames = static_cast<UInt32>(chunk.size() / clientAsbd.mChannelsPerFrame);
+        st = ::AudioConverterFillComplexBuffer(converter, feedToConverter, &feed, &frames, &abl,
+                                               nullptr);
+        if (frames) {
+            interleaved.insert(interleaved.end(), chunk.begin(),
+                               chunk.begin() + static_cast<ptrdiff_t>(frames) *
+                                                    clientAsbd.mChannelsPerFrame);
+        }
+        if (st != noErr) {
+            err = "解码中途出错，已停止。" + trackText(fileAsbd.mFormatID);
+            break;
+        }
+        if (frames == 0) { // 供给侧报尽（正常收尾或读包失败，见 feed.err）
+            if (feed.err != noErr)
+                err = "解码中途出错，已停止。" + trackText(fileAsbd.mFormatID);
+            break;
+        }
+    }
+
+    ::AudioConverterDispose(converter);
+    ::AudioFileClose(file);
+
+    if (!err.empty()) return false;
+    if (interleaved.empty()) {
+        err = "解码结果为空。音轨长度为零或数据已损坏。";
+        return false;
+    }
+    const int channels = static_cast<int>(clientAsbd.mChannelsPerFrame);
+    if (interleaved.size() % static_cast<size_t>(channels) != 0) {
+        // 末尾不足一帧的零头直接丢掉：对识别无影响，留着会让后续按帧切分错位
+        interleaved.resize(interleaved.size() - interleaved.size() % static_cast<size_t>(channels));
+    }
+
+    out.pcm = std::move(interleaved);
+    out.channels = channels;
+    out.sample_rate = static_cast<int>(fileAsbd.mSampleRate);
+    return true;
+}
+
+} // namespace xdec
+
+#endif // _WIN32 / __APPLE__
