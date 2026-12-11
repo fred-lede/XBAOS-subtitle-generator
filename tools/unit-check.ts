@@ -46,6 +46,11 @@ import {
   mergeSpeakerInto,
   migrateSpeakerMapping,
   normalizeSpeakerIndexes,
+  pruneSpeakerClusters,
+  buildTurnsFromSegments,
+  blendCentroid,
+  matchSpeaker,
+  normalizeVector,
   nextSpeakerIndex,
   pickSampleRange,
   planSpeakerMapping,
@@ -55,9 +60,14 @@ import {
 } from '../src/utils/speaker'
 import { buildWrapWords } from '../src/utils/wrapWords'
 import { isQuestion, punctuateCues } from '../src/utils/punct'
-import { deriveParagraphs, splitTextByRatios, type MeetingSegment } from '../src/utils/paragraphs'
+import {
+  deriveParagraphs,
+  splitByClause,
+  splitTextByRatios,
+  type MeetingSegment,
+} from '../src/utils/paragraphs'
 import { buildZip, crc32 } from '../src/utils/docx/zip'
-import { buildDocx } from '../src/utils/docx/docx'
+import { buildDocx, escapeXml } from '../src/utils/docx/docx'
 import { buildMeetingReport } from '../src/utils/docx/report'
 import { sniffImage } from '../src/utils/image'
 import { WRAP_DICT_RAW } from '../src/data/wrapDict'
@@ -4954,6 +4964,102 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
     '只该丢「整段就是一对括号」的那种',
   )
 
+  /* ---- 讲话人：碎片簇并回主簇 */
+  const pruned = pruneSpeakerClusters(
+    [
+      { start: 0, end: 10, speaker: 0 },
+      { start: 10, end: 12, speaker: 1 },
+    ],
+    [span(0, 10, 0), span(10, 12, 1)],
+    { minShare: 0.3, minSeconds: 6 },
+  )
+  check(
+    '只说了两秒的碎片簇并回主簇',
+    pruned.segments.every((s) => s.speaker === 0) && pruned.merged === 1,
+    JSON.stringify(pruned.segments.map((s) => s.speaker)),
+  )
+  check(
+    '占比较大的簇不被动',
+    pruneSpeakerClusters(
+      [
+        { start: 0, end: 10, speaker: 0 },
+        { start: 10, end: 20, speaker: 1 },
+      ],
+      [span(0, 10, 0), span(10, 20, 1)],
+    ).merged === 0,
+    '两个人各说一半，谁也不该被吞掉',
+  )
+  /* ---- 按句末标点切句（逐句认人的前提） */
+  check(
+    '按句末标点切句',
+    JSON.stringify(splitByClause('5070开太贵了呀。说实话已经够了！嗯，对？')) ===
+      JSON.stringify(['5070开太贵了呀。', '说实话已经够了！', '嗯，对？']),
+    JSON.stringify(splitByClause('5070开太贵了呀。说实话已经够了！嗯，对？')),
+  )
+  check(
+    '逗号不切：口语里太密，切碎之后声纹算不稳',
+    splitByClause('嗯，对，还是没用，').length === 1,
+    JSON.stringify(splitByClause('嗯，对，还是没用，')),
+  )
+  check('没有标点时原样一条', splitByClause('就是这样').length === 1)
+
+  /* ---- 在线讲话人：余弦匹配、质心滑动、由段落补 turns */
+  const base = normalizeVector([1, 0, 0, 0])
+  const near = normalizeVector([0.95, 0.1, 0, 0])
+  const far = normalizeVector([0, 0, 1, 0])
+  check('第一段没有可比的簇，要求新建', matchSpeaker(base, []) === -1)
+  check(
+    '相近声纹归入同一簇',
+    matchSpeaker(near, [{ centroid: base, seconds: 3, hits: 2 }]) === 0,
+  )
+  check(
+    '相差很远时另起一簇',
+    matchSpeaker(far, [{ centroid: base, seconds: 3, hits: 2 }]) === -1,
+    '阈值太松会把两个人粘成一个',
+  )
+  const blended = blendCentroid(base, near, 4)
+  check('质心仍是单位向量', Math.abs(Math.hypot(...blended) - 1) < 1e-6, blended.join(','))
+  check('质心朝新样本靠了一点', blended[1] > 0, blended.join(','))
+
+  const fromSegments = buildTurnsFromSegments([
+    { start: 0, end: 2, speaker: 0 },
+    { start: 2.1, end: 4, speaker: 0 },
+    { start: 4.2, end: 6, speaker: 1 },
+    { start: 9, end: 10, speaker: 0 },
+  ])
+  check(
+    '相邻同人合并成一条区间',
+    fromSegments.length === 3 && fromSegments[0].end === 4,
+    JSON.stringify(fromSegments),
+  )
+  check('换人的地方切开', fromSegments[1].speaker === 1 && fromSegments[1].start === 4.2)
+
+  check(
+    '换人时段落必须断开',
+    deriveParagraphs(
+      [
+        { id: 'a', start: 0, end: 2, text: '第一句。', speaker: 0 },
+        { id: 'b', start: 2, end: 4, text: '第二句。', speaker: 1 },
+      ],
+      [],
+      120,
+    ).length === 2,
+    '两个人说同一段话被合并成一段，正是「一句话里有别人」的来源',
+  )
+
+  check(
+    '短会议里说满六秒的人也保留',
+    pruneSpeakerClusters(
+      [
+        { start: 0, end: 60, speaker: 0 },
+        { start: 60, end: 66, speaker: 1 },
+      ],
+      [span(0, 60, 0), span(60, 66, 1)],
+      { minShare: 0.3, minSeconds: 6 },
+    ).merged === 0,
+    '按占比一刀切会把短会里的第二位讲话人删掉',
+  )
+
   // 引擎编号不保证从 0 起：实测单人录音返回的是 1，直接拼会变成「讲话人 2」
   const renorm = normalizeSpeakerIndexes(
     [
@@ -7553,6 +7659,36 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
   check('docx 有图片关系', docxText.includes('rIdImg1'))
   check('docx 里图片落在 media 目录', docxText.includes('word/media/note-1.png'))
 
+  /*
+   * OOXML 的两条硬规矩。子代理用 Open XML SDK 验过真实产物：pPr 子元素顺序错
+   * 会让每段各报一条 Schema 错误，Word 打开时提示「内容有问题」，修复过程里
+   * 静默丢掉批注底色与居中；控制字符混进去则整份文档打不开。
+   */
+  const docxSrc = readText('src/utils/docx/docx.ts')
+  check(
+    'pPr 子元素按 shd → spacing → ind → jc 排',
+    /opts\.shade[\s\S]{0,160}opts\.spacingBefore[\s\S]{0,160}opts\.indent[\s\S]{0,160}opts\.align/.test(
+      docxSrc,
+    ),
+    'CT_PPr 是序列类型，顺序错了每次导出都带 Schema 错误',
+  )
+  check(
+    '图片段落的 pPr 也是 spacing 在前',
+    /<w:spacing w:before="80" w:after="80"\/><w:jc w:val="center"\/>/.test(docxSrc),
+  )
+  check(
+    '换行写成 w:br 而不是空格',
+    docxSrc.includes('<w:br/>') && docxSrc.includes('split(/\\r\\n|\\r|\\n/)'),
+    '多行批注会被并成一行',
+  )
+  const ctrl = escapeXml('a\u0001b\nc\u0002')
+  check(
+    '控制字符被剔除、换行保留',
+    !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(ctrl) && ctrl.includes('\n'),
+    JSON.stringify(ctrl),
+  )
+  check('XML 特殊字符照旧转义', escapeXml('a<b&c"d') === 'a&lt;b&amp;c&quot;d', escapeXml('a<b&c"d'))
+
   const report = new TextDecoder().decode(
     buildMeetingReport({
       name: '周会',
@@ -7626,6 +7762,29 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
     '批注用笔图标进编辑，不只有双击',
     readText('src/components/note/NoteWorkbench.vue').includes("name=\"pencil\""),
     '双击是隐藏手势，卡片上得有一个看得见的入口',
+  )
+  check(
+    '纪要目录名挡掉 Windows 保留名',
+    meetingSrc.includes('RESERVED_NAMES'),
+    '给纪要起名 CON 会连目录都建不出来',
+  )
+  check(
+    '采集走 AudioWorklet 而不是主线程的 ScriptProcessor',
+    meetingStore.includes('audioWorklet.addModule') &&
+      meetingStore.includes('meeting-capture.js') &&
+      readText('public/meeting-capture.js').includes('registerProcessor'),
+    'ScriptProcessor 跑在主线程，界面一忙就整块丢音频',
+  )
+  check(
+    '原件与送模型的分成两份落盘',
+    meetingStore.includes('rawWav') && meetingStore.includes('feedWav') &&
+      meetingSrc.includes('temp ? `tmp/tmp-'),
+    '原件必须保持录音原始数据，只有送识别的那份才裁剪',
+  )
+  check(
+    '拼接前校验分段路径不越界',
+    meetingSrc.includes('startsWith(guarded)'),
+    'mergeChunks 是唯一会删文件的通道，rel 带一个 .. 就能删到项目之外',
   )
   check(
     '纪要识别走自己那份语言设置',

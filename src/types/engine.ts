@@ -179,14 +179,25 @@ export interface DiarizeOptions {
   numSpeakers?: number
   /**
    * 自动判断时的距离阈值。越大分出来的人越少。
-   * 不传时用主进程默认值（0.7，实测中文对话比 sherpa 默认的 0.5 准）。
+   * 不传时用引擎默认值 0.5 —— 实测偏松，调用方一般应当显式传 0.7。
    */
   threshold?: number
+  /** 短于这个秒数的静音不切开同一次发言 */
+  minDurationOff?: number
   threads?: number
 }
 
-/** `engine:diarize` 返回 */
-export interface DiarizeResult {
+/** `engine:embed` 返回：一条声纹向量 */
+export interface EngineEmbedResult {
+  ok: boolean
+  /** 向量维度（3D-Speaker 通常是 192） */
+  dim: number
+  /** 参与计算的有效时长，秒 */
+  seconds: number
+  vector: number[]
+}
+
+/** `engine:diarize` 返回 */export interface DiarizeResult {
   ok: boolean
   spans: DiarizationSpan[]
   /** 音频时长，秒 */
@@ -596,6 +607,9 @@ export interface XbaosBridge {
     /** 纪要的识别语言：zh / en / auto */
     getLanguage: () => Promise<{ language: string }>
     setLanguage: (language: string) => Promise<{ language: string }>
+    /** 预计讲话人数，0 表示自动 */
+    getSpeakers: () => Promise<{ speakers: number }>
+    setSpeakers: (count: number) => Promise<{ speakers: number }>
     /** 纪要根目录占用 */
     stats: () => Promise<{ bytes: number; files: number; rows: number }>
     openRoot: () => Promise<{ ok: boolean }>
@@ -607,7 +621,15 @@ export interface XbaosBridge {
     read: (id: string) => Promise<{ id: string; dir: string; doc: MeetingDoc }>
     write: (id: string, doc: MeetingDoc) => Promise<{ ok: boolean }>
     /** 录音分段落盘。data 为 16kHz 单声道 16 位 WAV 的字节 */
-    saveChunk: (id: string, index: number, data: Uint8Array) => Promise<{ rel: string; bytes: number }>
+    /** temp 为真时写到 tmp/：剪过尾部静音、送去识别的那一份，用完即删 */
+    saveChunk: (
+      id: string,
+      index: number,
+      data: Uint8Array,
+      temp?: boolean,
+    ) => Promise<{ rel: string; bytes: number }>
+    /** 删项目内的一个文件（临时副本用） */
+    removeFile: (id: string, rel: string) => Promise<{ ok: boolean }>
     /** 拼整段并清掉分段。files 按顺序给出相对路径 */
     mergeChunks: (id: string, files: string[]) => Promise<{ audio: string; seconds: number; bytes: number }>
     saveAsset: (id: string, data: Uint8Array, ext: string) => Promise<{ rel: string; bytes: number }>
@@ -859,6 +881,8 @@ export interface XbaosBridge {
     transcribe: (opts: TranscribeOptions) => Promise<TranscribeResult>
     /** 说话人分离。与当前识别模型无关，两套架构都能用 */
     diarize: (opts: DiarizeOptions) => Promise<DiarizeResult>
+    /** 单条声纹向量：实时纪要逐段给讲话人打标签 */
+    embed: (opts: { audio: string; threads?: number }) => Promise<EngineEmbedResult>
     onDiarizeProgress: (cb: (payload: { taskId: string | null; percent: number }) => void) => () => void
     abort: () => Promise<{ ok: boolean }>
     onStream: (cb: (payload: EngineStreamEvent) => void) => () => void

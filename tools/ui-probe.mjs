@@ -8570,13 +8570,80 @@ const scenarios = {
     check('开关尺寸与设置页一致（38×22）', side.trackW === 38, `${side.trackW}px`)
     check('底栏显示场数与占用', /场/.test(side.budget) && /占用/.test(side.budget), side.budget)
 
+    // 设置区只留标题与控件，每条下面那段解释全部去掉
+    const settings = await cdp.evaluate(`(() => ({
+      hints: document.querySelectorAll('.notelist__settings .setblock__hint').length,
+      blocks: document.querySelectorAll('.notelist__settings .setblock').length,
+      diarizeChecked: !!document.querySelector('.notelist__settings .switch input')?.checked,
+    }))()`)
+    check('设置区不再有说明文字', settings.hints === 0, `${settings.hints} 条`)
+    check('录音设置分五组', settings.blocks === 5, `${settings.blocks} 组`)
+    check('区分讲话人默认开启', settings.diarizeChecked === true, String(settings.diarizeChecked))
+
+    // 选中只由复选框负责，点整行走的是另一条路（进入工作台）
+    await cdp.evaluate(`document.querySelectorAll('.noterow__check')[0]?.click()`)
+    await sleep(200)
+    const onePicked = await cdp.evaluate(`(() => ({
+      selected: document.querySelectorAll('.noterow.is-selected').length,
+      title: document.querySelector('.col__head .col__title')?.textContent?.trim() ?? '',
+      checked: document.querySelectorAll('.noterow__check:checked').length,
+    }))()`)
+    check(
+      '勾选复选框选中一行',
+      onePicked.selected === 1 && onePicked.checked === 1,
+      JSON.stringify(onePicked),
+    )
+    check('选中后头部换成批量操作条', onePicked.title.includes('已选 1 项'), onePicked.title)
+
+    await cdp.evaluate(`document.querySelectorAll('.noterow__check')[1]?.click()`)
+    await sleep(200)
+    const twoPicked = await cdp.evaluate(`(() => ({
+      selected: document.querySelectorAll('.noterow.is-selected').length,
+      title: document.querySelector('.col__head .col__title')?.textContent?.trim() ?? '',
+      delBtn: [...document.querySelectorAll('.col__head button')].some((b) => b.textContent.includes('删除')),
+    }))()`)
+    check('再勾一个就是两行', twoPicked.selected === 2, JSON.stringify(twoPicked))
+    check('批量删除按钮出现', twoPicked.delBtn === true, JSON.stringify(twoPicked))
+
+    await cdp.evaluate(`[...document.querySelectorAll('.col__head button')].find((b) => b.textContent.includes('取消'))?.click()`)
+    await sleep(200)
+    check(
+      '取消能清空选中',
+      (await cdp.evaluate(`document.querySelectorAll('.noterow.is-selected').length`)) === 0,
+    )
+
+    // 行内三个操作常显，不再收进二级菜单
+    const acts = await cdp.evaluate(`(() => {
+      const row = document.querySelector('.noterow')
+      const btns = row ? [...row.querySelectorAll('.noterow__acts button')] : []
+      const more = row ? row.querySelector('.noterow__more') : null
+      return {
+        count: btns.length,
+        titles: btns.map((b) => b.title),
+        hasMore: !!more,
+        opacity: btns[0] ? getComputedStyle(btns[0]).opacity : '0',
+      }
+    })()`)
+    check('行内三个操作直接铺开', acts.count === 3, `${acts.count} 个：${acts.titles.join(' / ')}`)
+    check('不再有二级菜单按钮', acts.hasMore === false)
+    check('操作按钮常显（不靠悬停）', Number(acts.opacity) >= 0.5, acts.opacity)
+
     await shot(cdp, 'notes-list.png')
+
+    // 单击整行直接进去（不再要求双击）
+    await cdp.evaluate(`document.querySelector('.noterow')?.click()`)
+    await sleep(500)
+    check(
+      '单击整行进入工作台',
+      (await cdp.evaluate(`!!document.querySelector('.work__foot')`)) === true,
+    )
   },
 
   async 'notes-workbench'(cdp) {
     await goto(cdp, BASE + '/?view=notes&demo=1')
     await sleep(450)
-    await cdp.evaluate(`document.querySelector('.noterow')?.dispatchEvent(new MouseEvent('click', { bubbles: true }))`)
+    // 列表改成单击即进入
+    await cdp.evaluate(`document.querySelector('.noterow')?.click()`)
     await sleep(500)
 
     const layout = await cdp.evaluate(`(() => {
@@ -8738,7 +8805,7 @@ const scenarios = {
       `${noteBefore} → ${noteAfter}`,
     )
 
-    // 录音态：区分还没做，段头不能报「讲话人 1」
+    // 录音态：在线区分已经给段落打过标签，段头直接报出称呼，不再等整场结束
     await cdp.evaluate(`(() => {
       const pinia = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s
       pinia.get('meeting').doc.state = 'recording'
@@ -8748,13 +8815,99 @@ const scenarios = {
     const pendingText = await cdp.evaluate(
       `[...document.querySelectorAll('.mrow__speaker')].map((el) => el.textContent.trim())[0] ?? ''`,
     )
-    check('录音中的讲话人显示为待区分', pendingText === '等待区分讲话人', pendingText)
+    check('录音中已有标签就直接显示讲话人', pendingText === '主持', pendingText)
     await cdp.evaluate(`(() => {
       const pinia = document.querySelector('#app').__vue_app__.config.globalProperties.$pinia._s
       pinia.get('meeting').doc.state = 'closed'
       return true
     })()`)
     await sleep(200)
+
+    // 顶栏搜索：命中段落 → 跳转 → 高亮
+    await cdp.evaluate(`(() => {
+      const input = document.querySelector('.work__search input')
+      if (!input) return false
+      input.focus()
+      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+      setter.call(input, '预算')
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+      return true
+    })()`)
+    await sleep(300)
+    const hitCount = await cdp.evaluate(`document.querySelectorAll('.work__search-item').length`)
+    check('搜索能命中正文', hitCount > 0, `${hitCount} 条`)
+    await cdp.evaluate(`document.querySelector('.work__search-item')?.click()`)
+    await sleep(400)
+    check(
+      '跳转后那一段被高亮',
+      (await cdp.evaluate(`!!document.querySelector('.mrow.is-hit')`)) === true,
+    )
+
+    // 讲话人面板：能改名，也能把这一段换成别人
+    await cdp.evaluate(`document.querySelector('.mrow__speaker')?.click()`)
+    await sleep(250)
+    const panel = await cdp.evaluate(`(() => ({
+      open: !!document.querySelector('.speakerpanel'),
+      input: !!document.querySelector('.speakerpanel__input'),
+      items: document.querySelectorAll('.speakerpanel__item').length,
+    }))()`)
+    check('点讲话人弹出面板', panel.open === true && panel.input === true, JSON.stringify(panel))
+    check('面板里列出其他讲话人', panel.items >= 2, `${panel.items} 个`)
+
+    // 浮层必须真的「浮」起来：绝对定位 + 底色 + 竖排列表
+    const panelStyle = await cdp.evaluate(`(() => {
+      const el = document.querySelector('.speakerpanel')
+      if (!el) return null
+      const list = el.querySelector('.speakerpanel__list')
+      return {
+        position: getComputedStyle(el).position,
+        bg: getComputedStyle(el).backgroundColor,
+        dir: list ? getComputedStyle(list).flexDirection : '',
+        width: Math.round(el.getBoundingClientRect().width),
+      }
+    })()`)
+    check(
+      '浮层有定位与底色，不是裸的 DOM',
+      panelStyle?.position === 'absolute' && panelStyle?.bg !== 'rgba(0, 0, 0, 0)',
+      JSON.stringify(panelStyle),
+    )
+    check('可选项竖排一行一个', panelStyle?.dir === 'column', panelStyle?.dir)
+    check('浮层宽度收在 200 附近', (panelStyle?.width ?? 0) >= 180 && (panelStyle?.width ?? 0) <= 240, `${panelStyle?.width}px`)
+
+    // 浮层必须真的在最上层：中心点上命中的元素应当还是它自己
+    const onTop = await cdp.evaluate(`(() => {
+      const el = document.querySelector('.speakerpanel')
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height - 12)
+      return { inside: !!hit?.closest('.speakerpanel'), tag: hit?.className || hit?.tagName || '' }
+    })()`)
+    check('浮层没有被下面的段落盖住', onTop?.inside === true, JSON.stringify(onTop))
+
+    // 录音中每个段落都挂 is-live。动画结束后不能残留 filter ——
+    // 带 filter 的元素会形成层叠上下文，把后面的段落压到浮层上面。
+    await cdp.evaluate(`document.querySelector('.mrow')?.classList.add('is-live')`)
+    await sleep(700)
+    const liveFilter = await cdp.evaluate(
+      `getComputedStyle(document.querySelector('.mrow.is-live')).filter`,
+    )
+    check('入场动画结束后不残留 filter', liveFilter === 'none', liveFilter)
+
+    const beforeSpeaker = await cdp.evaluate(
+      `document.querySelector('.mrow__speaker')?.textContent?.trim() ?? ''`,
+    )
+    await cdp.evaluate(`document.querySelectorAll('.speakerpanel__item')[1]?.click()`)
+    await sleep(350)
+    const afterSpeaker = await cdp.evaluate(`(() => ({
+      open: !!document.querySelector('.speakerpanel'),
+      text: document.querySelector('.mrow__speaker')?.textContent?.trim() ?? '',
+    }))()`)
+    check('点一下就关掉面板', afterSpeaker.open === false)
+    check(
+      '这一段换成了另一个讲话人',
+      afterSpeaker.text !== beforeSpeaker,
+      `${beforeSpeaker} → ${afterSpeaker.text}`,
+    )
 
     await shot(cdp, 'notes-workbench.png')
   },

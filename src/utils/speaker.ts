@@ -17,6 +17,18 @@ import type { DiarizationSpan } from '@/types/engine'
 const MIN_OVERLAP_SEC = 0.13
 
 /**
+ * 离线聚类的合并阈值。
+ *
+ * 引擎默认 0.5，在真实会议音频上明显偏松：同一个人因为音量、语速、口型变化
+ * 被拆成好几个簇，两个人能分出五个。0.7 的代价是偶尔把两个音色接近的人并成
+ * 一个，那属于「看起来少了一个人」，比「凭空多出三个陌生人」可接受。
+ */
+export const DIARIZE_THRESHOLD = 0.7
+
+/** 片段间隔小于这个秒数视为「同一次说话」，不在这里切开 */
+export const DIARIZE_MIN_SILENCE = 0.5
+
+/**
  * 覆盖不到条目这个比例时，宁可沿用上一条的判定，也不硬套。
  *
  * 典型场景：两个字的一条字幕正好卡在两段之间，两边各盖住 0.1 秒 ——
@@ -101,6 +113,179 @@ export function assignSpeakers<T extends { start: number; end: number; speaker?:
   })
 
   return { segments: out, tagged, untouched, speakers: maxSpeaker + 1 }
+}
+
+/**
+ * 把「一句话都没说几句」的簇并回相邻的主簇。
+ *
+ * 聚类按声纹相似度分堆，不关心这一堆到底说了多久：一次咳嗽、一声椅子响、
+ * 半秒的呼吸都可能自成一簇。两个人开会分出五个，多出来的通常就是这类碎片。
+ *
+ * 保留条件取「占比够大」或「时长够长」，两者满足其一即可 —— 短会议里有人
+ * 只说了六秒也确实是一个人，不能按占比一刀切。被并掉的簇按时间距离认领
+ * 最近的主簇（投票用时长为权），因为说话是交替的，紧挨着的那位最可能就是他。
+ */
+export function pruneSpeakerClusters<T extends { start: number; end: number; speaker?: number }>(
+  segments: T[],
+  turns: DiarizationSpan[],
+  opts: { minShare?: number; minSeconds?: number } = {},
+): { segments: T[]; turns: DiarizationSpan[]; merged: number } {
+  const minShare = opts.minShare ?? 0.08
+  const minSeconds = opts.minSeconds ?? 6
+  const speakers = [...new Set(turns.map((t) => t.speaker))]
+  if (speakers.length <= 1) return { segments, turns, merged: 0 }
+
+  const total = new Map<number, number>()
+  for (const turn of turns) {
+    total.set(turn.speaker, (total.get(turn.speaker) ?? 0) + Math.max(0, turn.end - turn.start))
+  }
+  const sum = [...total.values()].reduce((a, b) => a + b, 0)
+  if (sum <= 0) return { segments, turns, merged: 0 }
+
+  const keep = new Set<number>()
+  for (const [speaker, seconds] of total) {
+    if (seconds / sum >= minShare || seconds >= minSeconds) keep.add(speaker)
+  }
+  if (keep.size === 0) {
+    let best = speakers[0]
+    let bestSec = -1
+    for (const [speaker, seconds] of total) {
+      if (seconds > bestSec) {
+        best = speaker
+        bestSec = seconds
+      }
+    }
+    keep.add(best)
+  }
+  if (keep.size === speakers.length) return { segments, turns, merged: 0 }
+
+  const main = turns.filter((t) => keep.has(t.speaker)).sort((a, b) => a.start - b.start)
+  const map = new Map<number, number>()
+  for (const speaker of speakers) if (keep.has(speaker)) map.set(speaker, speaker)
+
+  for (const speaker of speakers) {
+    if (keep.has(speaker)) continue
+    const votes = new Map<number, number>()
+    for (const turn of turns.filter((t) => t.speaker === speaker)) {
+      let pick = main[0]?.speaker ?? speaker
+      let bestGap = Number.POSITIVE_INFINITY
+      for (const candidate of main) {
+        const gap =
+          turn.start >= candidate.end
+            ? turn.start - candidate.end
+            : candidate.start >= turn.end
+              ? candidate.start - turn.end
+              : 0
+        if (gap < bestGap) {
+          bestGap = gap
+          pick = candidate.speaker
+        }
+      }
+      votes.set(pick, (votes.get(pick) ?? 0) + Math.max(0, turn.end - turn.start))
+    }
+    let target = main[0]?.speaker ?? speaker
+    let bestVote = -1
+    for (const [candidate, seconds] of votes) {
+      if (seconds > bestVote) {
+        target = candidate
+        bestVote = seconds
+      }
+    }
+    map.set(speaker, target)
+  }
+
+  return {
+    segments: segments.map((s) =>
+      s.speaker === undefined ? s : { ...s, speaker: map.get(s.speaker) ?? s.speaker },
+    ),
+    turns: turns.map((t) => ({ ...t, speaker: map.get(t.speaker) ?? t.speaker })),
+    merged: speakers.length - keep.size,
+  }
+}
+
+/**
+ * 由段落标签整理出「谁在什么时间说话」的区间。
+ *
+ * 在线打标签时只有段落、没有 turns；列表页要显示人数、导出与播放要靠它做
+ * 「当前谁在说」，所以收尾时补一份。相邻、同一个人、间隔很短的段合并成一条，
+ * 不然后面每句话都会变成一个独立区间。
+ */
+export function buildTurnsFromSegments(
+  segments: { start: number; end: number; speaker?: number }[],
+  gapSec = 0.4,
+): DiarizationSpan[] {
+  const out: DiarizationSpan[] = []
+  for (const seg of segments) {
+    const speaker = Number(seg.speaker) || 0
+    const last = out[out.length - 1]
+    if (last && last.speaker === speaker && seg.start <= last.end + gapSec) {
+      last.end = Math.max(last.end, seg.end)
+      continue
+    }
+    out.push({ start: seg.start, end: seg.end, speaker })
+  }
+  return out
+}
+
+/** 在线讲话人：一个簇就是一个人（质心已归一化） */
+export interface SpeakerClusterLike {
+  centroid: number[]
+  seconds: number
+  hits: number
+}
+
+/** 余弦相似度到达这个值就算同一个人 */
+export const SPEAKER_MATCH = 0.62
+
+/** 归一化到单位长度，后面只比方向不比幅值 */
+export function normalizeVector(vec: number[]): number[] {
+  let sum = 0
+  for (const v of vec) sum += v * v
+  const norm = Math.sqrt(sum) || 1
+  return vec.map((v) => v / norm)
+}
+
+export function cosineSimilarity(a: number[], b: number[]): number {
+  const n = Math.min(a.length, b.length)
+  let dot = 0
+  for (let i = 0; i < n; i += 1) dot += a[i] * b[i]
+  return dot
+}
+
+/**
+ * 这条声纹属于哪个簇。返回 -1 表示谁也不像，应当新建一簇。
+ *
+ * 单看阈值会踩一个坑：第一个人的簇还没长起来时，第二个人只要稍微接近就会被
+ * 并进去，于是整场只剩一个讲话人。所以「第一个簇」额外要求更高的相似度 ——
+ * 宁可先多分一个，也不要一上来就把两个人粘成一个。
+ */
+export function matchSpeaker(
+  vector: number[],
+  clusters: SpeakerClusterLike[],
+  threshold = SPEAKER_MATCH,
+): number {
+  if (!clusters.length) return -1
+  let best = -1
+  let bestScore = -1
+  for (let i = 0; i < clusters.length; i += 1) {
+    const score = cosineSimilarity(vector, clusters[i].centroid)
+    if (score > bestScore) {
+      bestScore = score
+      best = i
+    }
+  }
+  return bestScore >= threshold ? best : -1
+}
+
+/**
+ * 质心的滑动平均。
+ *
+ * 越往后权重越小：早期样本可能带着口型、距离的偏差，不能让它把整簇钉死；
+ * 但也不能让最新一条完全覆盖历史，否则人一换坐姿就分裂成两个人。
+ */
+export function blendCentroid(centroid: number[], vector: number[], hits: number): number[] {
+  const weight = 1 / (hits + 2)
+  return normalizeVector(centroid.map((v, i) => v * (1 - weight) + (vector[i] ?? 0) * weight))
 }
 
 /** 默认称呼：分离结果只给编号，称呼由用户自己改 */

@@ -25,6 +25,7 @@ import {
   createNote as meetingCreate,
   getDiarize as meetingGetDiarize,
   getLanguage as meetingGetLanguage,
+  getSpeakers as meetingGetSpeakers,
   getRoot as meetingRoot,
   listNotes as meetingList,
   mergeChunks as meetingMerge,
@@ -37,10 +38,12 @@ import {
   renameNote as meetingRename,
   revealNote as meetingReveal,
   saveAsset as meetingSaveAsset,
+  removeFile as meetingRemoveFile,
   saveChunk as meetingSaveChunk,
   saveReport as meetingSaveReport,
   setDiarize as meetingSetDiarize,
   setLanguage as meetingSetLanguage,
+  setSpeakers as meetingSetSpeakers,
   setRoot as meetingSetRoot,
   writeNote as meetingWrite,
 } from './meeting.js'
@@ -2559,6 +2562,7 @@ function registerIpc() {
           embedModel,
           numSpeakers: opts.numSpeakers,
           threshold: opts.threshold,
+          minDurationOff: opts.minDurationOff,
           threads: opts.threads,
         },
         (msg) => {
@@ -2581,6 +2585,52 @@ function registerIpc() {
       // 一次性任务，跑完就退：不留一个几十 MB 的常驻进程等下次再用
       await client.stop().catch(() => {})
     }
+  })
+
+  /*
+   * 声纹提取：常驻一个 ONNX 引擎进程。
+   *
+   * 不能照 diarize 的做法每段新建一次 —— 那条路要加载两个模型再跑完整聚类，
+   * 而这里每次只算一个向量，进程启动与模型加载会占掉九成时间。
+   * 引擎内部还按模型路径缓存了 extractor，连续调用只剩推理开销。
+   */
+  let embedClientPromise = null
+  const ensureEmbedClient = async () => {
+    if (embedClientPromise) return embedClientPromise
+    embedClientPromise = (async () => {
+      const { exe } = engineInfo(ARCH_SHERPA)
+      if (!exe) throw new Error('找不到 ONNX 引擎，无法提取声纹')
+      const client = new EngineClient(exe, [])
+      client.on('log', (level, text) => {
+        if (level === 'error' || level === 'warn') console.error(`[embed:${level}] ${text}`)
+        else if (isDev) console.log(`[embed:${level}] ${text}`)
+      })
+      return client
+    })()
+    // 起不来就清掉，下次还能重试
+    embedClientPromise.catch(() => {
+      embedClientPromise = null
+    })
+    return embedClientPromise
+  }
+
+  ipcMain.handle('engine:embed', async (_event, opts = {}) => {
+    const audio = typeof opts.audio === 'string' ? opts.audio : ''
+    if (!audio) throw new Error('没有指定音频文件')
+    if (!existsSync(audio)) throw new Error(`音频文件不存在：${audio}`)
+
+    const dir = diarizationModelDir({
+      isPackaged: app.isPackaged,
+      resourcesPath: process.resourcesPath,
+    })
+    const embedModel = path.join(dir, DIARIZATION_FILES.embedding)
+    if (!existsSync(embedModel)) {
+      throw new Error(`缺少声纹模型，请确认 ${dir} 下的文件完整`)
+    }
+
+    const client = await ensureEmbedClient()
+    const done = await client.embed({ audio, embedModel, threads: opts.threads })
+    return { ok: true, dim: done.dim, seconds: done.seconds, vector: done.vector }
   })
 
   ipcMain.handle('engine:abort', async () => {
@@ -2643,15 +2693,18 @@ function registerIpc() {
   ipcMain.handle('meeting:setDiarize', (_event, on) => meetingSetDiarize(on))
   ipcMain.handle('meeting:language', () => meetingGetLanguage())
   ipcMain.handle('meeting:setLanguage', (_event, language) => meetingSetLanguage(language))
+  ipcMain.handle('meeting:speakers', () => meetingGetSpeakers())
+  ipcMain.handle('meeting:setSpeakers', (_event, count) => meetingSetSpeakers(count))
   ipcMain.handle('meeting:stats', () => meetingStats())
   ipcMain.handle('meeting:openRoot', () => meetingOpenRoot())
   ipcMain.handle('meeting:list', () => meetingList())
   ipcMain.handle('meeting:create', (_event, opts) => meetingCreate(opts ?? {}))
   ipcMain.handle('meeting:read', (_event, id) => meetingRead(id))
   ipcMain.handle('meeting:write', (_event, id, doc) => meetingWrite(id, doc))
-  ipcMain.handle('meeting:saveChunk', (_event, id, index, data) =>
-    meetingSaveChunk(id, index, data instanceof Uint8Array ? data : new Uint8Array(data)),
+  ipcMain.handle('meeting:saveChunk', (_event, id, index, data, temp) =>
+    meetingSaveChunk(id, index, data instanceof Uint8Array ? data : new Uint8Array(data), Boolean(temp)),
   )
+  ipcMain.handle('meeting:removeFile', (_event, id, rel) => meetingRemoveFile(id, rel))
   ipcMain.handle('meeting:mergeChunks', (_event, id, files) => meetingMerge(id, files))
   ipcMain.handle('meeting:asset', (_event, id, data, ext) =>
     meetingSaveAsset(id, data instanceof Uint8Array ? data : new Uint8Array(data), ext),

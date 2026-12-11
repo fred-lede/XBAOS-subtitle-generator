@@ -5,18 +5,18 @@
  * 与导入页同构：两张大卡片不随页面滚动、各卡片内部自己滚，页面本身不滚，
  * 动作按钮在底栏。左边是纪要列表（一行一个目录），右边是录音设置。
  *
- * 排序按录制时间倒序，最新的在最上面 —— 用户找的通常是刚开完的那场会。
+ * 选中按字幕工作台那一套：单击替换、Ctrl 切换、Shift 连选、双击打开。
+ * 行右侧的三个操作直接铺开，不再收进二级菜单 —— 一行只有三个图标，
+ * 最窄的三百像素栏位也放得下。
  */
 import { computed, nextTick, ref } from 'vue'
 import { useMeetingStore } from '@/stores/meeting'
 import Icon from '@/components/Icon.vue'
-import UiMenu from '@/components/UiMenu.vue'
 import { formatBytes } from '@/utils/format'
 import type { MeetingSummary } from '@/types/meeting'
 
 const meeting = useMeetingStore()
 
-const menu = ref<{ x: number; y: number; id: string } | null>(null)
 const renamingId = ref<string | null>(null)
 const renameText = ref('')
 
@@ -29,8 +29,15 @@ const usage = computed(() => {
   return formatBytes(s.bytes)
 })
 
-function toggleDiarize(event: Event): void {
-  void meeting.setDiarize((event.target as HTMLInputElement).checked)
+/** 开关双向绑定：直接写 store，写盘由 setDiarize 负责 */
+const diarizeOn = computed({
+  get: () => meeting.diarizeOn,
+  set: (value: boolean) => void meeting.setDiarize(value),
+})
+
+function onSpeakerHint(event: Event): void {
+  const raw = (event.target as HTMLInputElement).value.trim()
+  void meeting.setSpeakerHint(raw ? Number(raw) : 0)
 }
 
 function clock(sec: number): string {
@@ -47,19 +54,14 @@ function dateText(ms: number): string {
   return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-function openMenu(event: MouseEvent, row: MeetingSummary): void {
-  event.stopPropagation()
-  const rect = (event.currentTarget as HTMLElement).getBoundingClientRect()
-  menu.value = { x: rect.left, y: rect.bottom + 4, id: row.id }
+/** 单击一整行就是「进去」，选中只由左侧复选框负责 —— 双击进入不符合直觉 */
+function openRow(row: MeetingSummary): void {
+  if (renamingId.value === row.id) return
+  void meeting.open(row.id)
 }
 
-function onPick(key: string): void {
-  const id = menu.value?.id
-  menu.value = null
-  if (!id) return
-  if (key === 'rename') startRename(id)
-  else if (key === 'reveal') void meeting.revealRow(id)
-  else if (key === 'remove') void meeting.removeRow(id)
+function toggleRow(row: MeetingSummary): void {
+  meeting.selectRow(row.id, 'toggle')
 }
 
 async function startRename(id: string): Promise<void> {
@@ -82,6 +84,10 @@ async function commitRename(): Promise<void> {
   await meeting.renameRow(id, name)
 }
 
+function removeOne(id: string): void {
+  void meeting.removeRow(id)
+}
+
 async function start(): Promise<void> {
   await meeting.startRecording({ source: meeting.recordingSource })
 }
@@ -97,14 +103,28 @@ function openRoot(): void {
       <div class="view__body-inner">
         <section class="col">
           <header class="col__head">
-            <Icon name="list" :size="14" class="notelist__headicon" />
-            <span class="col__title">纪要</span>
-            <span class="spacer" />
-            <label class="notelist__search">
-              <Icon name="search" :size="13" />
-              <input v-model="meeting.listQuery" type="search" placeholder="搜索纪要" spellcheck="false" />
-            </label>
-            <span class="notelist__count">{{ rows.length }} 场</span>
+            <!-- 有选中就把头部换成批量操作条：这一层是唯一能整体处置多份内容的地方 -->
+            <template v-if="meeting.hasSelection">
+              <span class="col__title">已选 {{ meeting.selectedIds.length }} 项</span>
+              <span class="spacer" />
+              <button class="btn btn--sm" type="button" @click="meeting.removeSelected()">
+                <Icon name="trash" :size="13" />
+                <span>删除</span>
+              </button>
+              <button class="btn btn--sm" type="button" @click="meeting.clearSelection()">
+                <span>取消</span>
+              </button>
+            </template>
+            <template v-else>
+              <Icon name="list" :size="14" class="notelist__headicon" />
+              <span class="col__title">纪要</span>
+              <span class="spacer" />
+              <label class="notelist__search">
+                <Icon name="search" :size="13" />
+                <input v-model="meeting.listQuery" type="search" placeholder="搜索纪要" spellcheck="false" />
+              </label>
+              <span class="notelist__count">{{ rows.length }} 场</span>
+            </template>
           </header>
 
           <div v-if="rows.length" class="notelist__rows">
@@ -112,20 +132,34 @@ function openRoot(): void {
               v-for="row in rows"
               :key="row.id"
               class="noterow"
-              :class="{ 'is-recording': row.state === 'recording' }"
-              @click="meeting.open(row.id)"
+              :class="{
+                'is-recording': row.state === 'recording',
+                'is-selected': meeting.selectedIds.includes(row.id),
+              }"
+              :title="'打开「' + row.name + '」'"
+              @click="openRow(row)"
             >
+              <input
+                class="noterow__check"
+                type="checkbox"
+                :checked="meeting.selectedIds.includes(row.id)"
+                :aria-label="'选中「' + row.name + '」'"
+                @click.stop
+                @change="toggleRow(row)"
+              />
+
               <div class="noterow__main">
                 <input
                   v-if="renamingId === row.id"
                   v-model="renameText"
                   class="noterow__rename"
                   @click.stop
+                  @dblclick.stop
                   @keydown.enter.prevent="commitRename"
                   @keydown.esc.prevent="renamingId = null"
                   @blur="commitRename"
                 />
-                <span v-else class="noterow__name" :title="row.name">{{ row.name }}</span>
+                <span v-else class="noterow__name">{{ row.name }}</span>
                 <span class="noterow__meta">
                   {{ dateText(row.recordedAt) }}　{{ clock(row.durationSec) }}
                   <!-- 没做过区分时不报人数：那只是「全部算同一个人」，说了会误导 -->
@@ -135,9 +169,22 @@ function openRoot(): void {
               </div>
 
               <span v-if="row.state === 'recording'" class="noterow__tag">录音中断</span>
-              <button class="noterow__more" type="button" title="更多操作" @click="openMenu($event, row)">
-                <Icon name="chevron-down" :size="14" />
-              </button>
+
+              <span class="noterow__acts">
+                <button type="button" title="重命名" @click.stop="startRename(row.id)">
+                  <Icon name="pencil" :size="12" />
+                </button>
+                <button
+                  type="button"
+                  title="在资源管理器中显示"
+                  @click.stop="meeting.revealRow(row.id)"
+                >
+                  <Icon name="folder-open" :size="12" />
+                </button>
+                <button class="is-danger" type="button" title="删除" @click.stop="removeOne(row.id)">
+                  <Icon name="trash" :size="12" />
+                </button>
+              </span>
             </div>
           </div>
 
@@ -172,9 +219,6 @@ function openRoot(): void {
                   <span>打开文件夹</span>
                 </button>
               </div>
-              <p class="setblock__hint">
-                更改后只影响之后新建的纪要，已经存在的纪要需要自行移动。
-              </p>
             </section>
 
             <section class="setblock">
@@ -216,19 +260,28 @@ function openRoot(): void {
                   {{ item.label }}
                 </button>
               </div>
-              <p class="setblock__hint">
-                固定一种语言比逐段自动判断更稳。选自动时，短片段容易被听成别的语言。
-              </p>
             </section>
 
             <section class="setblock">
-              <div class="setblock__head"><span>结束后区分讲话人</span></div>
+              <div class="setblock__head"><span>区分讲话人</span></div>
               <label class="switch">
-                <input :checked="meeting.diarizeOn" type="checkbox" @change="toggleDiarize" />
+                <input v-model="diarizeOn" type="checkbox" />
                 <span class="switch__track" />
                 <span class="switch__label">{{ meeting.diarizeOn ? '开启' : '关闭' }}</span>
               </label>
-              <p class="setblock__hint">讲话人的区分将在本次纪要结束后进行。</p>
+            </section>
+
+            <section class="setblock">
+              <div class="setblock__head"><span>预计讲话人数</span></div>
+              <input
+                class="notelist__num"
+                type="number"
+                min="1"
+                max="12"
+                placeholder="自动"
+                :value="meeting.speakerHint || ''"
+                @change="onSpeakerHint"
+              />
             </section>
           </div>
         </section>
@@ -248,19 +301,6 @@ function openRoot(): void {
         </button>
       </div>
     </footer>
-
-    <UiMenu
-      v-if="menu"
-      :x="menu.x"
-      :y="menu.y"
-      :items="[
-        { key: 'rename', label: '重命名' },
-        { key: 'reveal', label: '在资源管理器中显示' },
-        { key: 'remove', label: '删除', danger: true },
-      ]"
-      @pick="onPick"
-      @close="menu = null"
-    />
   </div>
 </template>
 
@@ -345,10 +385,10 @@ function openRoot(): void {
 .noterow {
   display: flex;
   align-items: center;
-  gap: var(--space-3);
-  padding: 9px var(--space-3);
+  gap: var(--space-2);
+  padding: 8px var(--space-2);
   border-radius: var(--radius-md);
-  cursor: pointer;
+  cursor: default;
   transition: background var(--dur-fast) var(--ease-out);
 }
 
@@ -356,8 +396,27 @@ function openRoot(): void {
   background: var(--color-bg-hover);
 }
 
+/* 选中态与字幕条同一套：底色抬起 + 强调描边 + 名称加粗 */
+.noterow.is-selected {
+  background: var(--color-bg-raised);
+  box-shadow: inset 0 0 0 1px var(--color-accent-border);
+}
+
+.noterow.is-selected .noterow__name {
+  color: var(--color-text-primary);
+  font-weight: var(--weight-semibold);
+}
+
 .noterow.is-recording .noterow__name {
   color: var(--color-warning-text);
+}
+
+.noterow__check {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  accent-color: var(--color-accent);
+  cursor: pointer;
 }
 
 .noterow__main {
@@ -366,6 +425,7 @@ function openRoot(): void {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  cursor: pointer;
 }
 
 .noterow__name {
@@ -403,26 +463,36 @@ function openRoot(): void {
   font-size: 10px;
 }
 
-.noterow__more {
+/* 三个操作常显，不靠悬停：藏起来用户就不知道这一行能做什么 */
+.noterow__acts {
   flex: none;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.noterow__acts button {
   width: 22px;
   height: 22px;
   display: grid;
   place-items: center;
   border-radius: var(--radius-sm);
   color: var(--color-text-tertiary);
-  opacity: 0;
+  opacity: 0.55;
   transition: opacity var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
 }
 
-.noterow:hover .noterow__more,
-.noterow__more:focus-visible {
+.noterow:hover .noterow__acts button {
   opacity: 1;
 }
 
-.noterow__more:hover {
-  background: var(--color-bg-raised);
+.noterow__acts button:hover {
+  background: var(--color-bg-hover);
   color: var(--color-text-primary);
+}
+
+.noterow__acts button.is-danger:hover {
+  color: var(--color-danger-text);
 }
 
 .notelist__empty {
@@ -495,11 +565,21 @@ function openRoot(): void {
   flex-wrap: wrap;
 }
 
-.setblock__hint {
-  margin: 0;
+.notelist__num {
+  width: 84px;
+  height: 26px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--color-border);
+  background: var(--color-bg-inset);
+  color: var(--color-text-primary);
   font-size: 11px;
-  line-height: 1.6;
-  color: var(--color-text-tertiary);
+  font-variant-numeric: tabular-nums;
+  outline: none;
+}
+
+.notelist__num:focus {
+  border-color: var(--color-accent-border);
 }
 
 .source {
