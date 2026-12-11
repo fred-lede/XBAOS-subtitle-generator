@@ -502,11 +502,13 @@ const scenarios = {
   async engine({ cdp }) {
     const status = await cdp.evaluate(`window.xbaos.engine.status()`)
     check('引擎握手成功', status?.ok === true, status?.error || `whisper ${status?.whisper}`)
+    // GPU 后端名字随平台：Windows 带 Vulkan，macOS 带 Metal（见 engine/src/main.cpp 的 cmdPing）
+    const gpuBackend = process.platform === 'darwin' ? 'metal' : 'vulkan'
     check(
-      '后端清单包含 cpu 与 vulkan',
+      `后端清单包含 cpu 与 ${gpuBackend}`,
       Array.isArray(status?.backends) &&
         status.backends.includes('cpu') &&
-        status.backends.includes('vulkan'),
+        status.backends.includes(gpuBackend),
       JSON.stringify(status?.backends),
     )
   },
