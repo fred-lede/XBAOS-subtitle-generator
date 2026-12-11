@@ -159,10 +159,14 @@ target_include_directories(xbaos-engine-asr PRIVATE
 
 target_link_libraries(xbaos-engine-asr PRIVATE sherpa-onnx-c-api)
 
-# AAC / MP4 由 Windows 自带的 Media Foundation 解码（与 whisper 引擎同一份实现）。
-# 系统库，不随包分发，本仓库没有 AAC 解码代码，详见 mfdec.cpp 顶部。
+# AAC / MP4 由系统自带的解码器处理（与 whisper 引擎同一份实现）：
+# Windows 走 Media Foundation，macOS 走 AudioToolbox。系统库，不随包分发，
+# 本仓库没有 AAC 解码代码，详见 mfdec.cpp 顶部。
 if(WIN32)
     target_link_libraries(xbaos-engine-asr PRIVATE mfplat mfreadwrite mfuuid ole32 shlwapi shell32)
+endif()
+if(APPLE)
+    target_link_libraries(xbaos-engine-asr PRIVATE "-framework AudioToolbox")
 endif()
 
 if(XBAOS_HAS_OPUS)

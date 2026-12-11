@@ -870,6 +870,7 @@ onBeforeUnmount(() => {
   width: 320px;
   max-height: 300px;
   overflow-y: auto;
+  scrollbar-gutter: stable;
   padding: var(--space-1);
   display: flex;
   flex-direction: column;
