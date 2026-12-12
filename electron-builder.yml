@@ -17,6 +17,9 @@ copyright: © 2026 XBAOS
 # 可执行文件名保持英文且**不随产品名改**：它同时是安装目录名与进程名，
 # 改了等于换一个软件装，老版本不会被覆盖。产品名只影响界面与快捷方式。
 executableName: XBAOS-Subtitle-Generator
+# macOS 打包后对 .app 做 ad-hoc 重簽（見 build/afterPack.js）：官方 Electron
+# zip 的簽名封印在重打包後已破，不重簽會讓 Gatekeeper 對下載的包報「已損壞」
+afterPack: ./build/afterPack.js
 
 directories:
   output: release
