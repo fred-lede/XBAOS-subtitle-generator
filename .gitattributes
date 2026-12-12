@@ -4,3 +4,7 @@
 # 而 tools/ 下的守门脚本是按 `\n` 切源码做断言的 —— 文件一经 git 重写成
 # CRLF，那些断言会集体误报（表现为「样式明明还在，却找不到」）。
 * text=auto eol=lf
+
+# NSIS 許可頁：tools/build-license.mjs 有意輸出 CRLF（見其 107 行），
+# 全域 eol=lf 會讓每次打包後都出現一個純行尾差異的髒檔，這裡豁免。
+build/license.txt text eol=crlf
