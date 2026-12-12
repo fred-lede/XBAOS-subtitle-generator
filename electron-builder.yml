@@ -104,7 +104,10 @@ mac:
   category: public.app-category.productivity
   target:
     - target: dmg
-      arch: [x64, arm64]
+      # 只出 arm64：引擎是原生二进位（Metal dylib 必須在同架構機器上編譯連結），
+      # 在 arm64 打包機上產的 x64 dmg 會裝進 arm64 引擎，Intel 用戶必然跑不起來。
+      # x64 dmg 要嘛找 Intel 機器編引擎後打包，要嘛等上游的官方 mac 包。
+      arch: [arm64]
   # tools/make-icons.py 生成（mac 机走 iconutil，非 mac 机回退手写 icns 容器）
   icon: build/icon.icns
   # 识别引擎（mac 侧，无后缀）。
@@ -124,9 +127,9 @@ mac:
       to: engine/libsherpa-onnx-c-api.dylib
     - from: engine-onnx/build/_deps/onnxruntime-src/lib/libonnxruntime.dylib
       to: engine/libonnxruntime.dylib
-    # 二进制与 dylib 放到同一个 Resources/engine/ 目录后，引擎的 @rpath
-    # 指向其所在目录（$ORIGIN 之外的绝对 rpath 失效）—— 打包态下
-    # 实际由引擎可执行文件同目录的 dylib 兜底。
+    # 二进制与 dylib 放到同一个 Resources/engine/ 目录。注意 macOS 没有
+    # $ORIGIN 语义，构建期的绝对 rpath 在用户机器上必然失效 —— 引擎的
+    # @executable_path rpath 由 engine-onnx/build.sh 在构建后补上并重签。
   # 实时纪要（2026-12 上游功能）要用麦克风。macOS 缺这个键时，任何
   # getUserMedia 请求会直接把整个应用被系统杀掉（TCC 强制），不只是录音失败。
   # 键随 dmg 里的 Info.plist 分发；开发模式由 Electron.app 自带同名键兜底。

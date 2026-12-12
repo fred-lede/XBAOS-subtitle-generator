@@ -270,13 +270,15 @@ bash engine/build.sh metal        # GGML 引擎（Metal + CPU 单二进制）
 bash engine-onnx/build.sh         # ONNX 引擎（onnxruntime 自动取 osx 库）
 ```
 
-打包（未签名，双架构 dmg）：
+打包（未签名，arm64 dmg）：
 
 ```bash
 npm run dist:mac
 ```
 
-产物在 `release/`：`小包听幕-<版本>-x64.dmg` 与 `小包听幕-<版本>-arm64.dmg`。
+产物在 `release/`：`小包听幕-<版本>-arm64.dmg`。
+引擎是原生二进位，打包机只能产出与本机同架构的包（macOS 上没有 $ORIGIN 兜底，
+跨架构引擎必崩），所以 x64 dmg 需要在 Intel 机器上重复同样的构建与打包步骤。
 未签名与公证是**有意省略**的后续步骤（需要 Apple 开发者账号），当前 dmg 供本地与测试使用。
 
 ### 预览参数（仅开发模式生效）
