@@ -59,6 +59,7 @@ import {
   speakerName,
 } from '../src/utils/speaker'
 import { buildWrapWords } from '../src/utils/wrapWords'
+import { LEGAL_EFFECTIVE } from '../src/legal/index'
 import { isQuestion, punctuateCues } from '../src/utils/punct'
 import {
   deriveParagraphs,
@@ -4485,6 +4486,28 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
   )
 
   /*
+   * 安装器的许可页必须是全文。
+   *
+   * 此前这一页只写摘要，并让用户去软件「关于」页看全文；可那时软件还没装。
+   * 用户指出这一点之后改成由 `tools/build-license.mjs` 从同一份协议正文生成，
+   * 这条守的是「生成物过期」：改了协议却没重新生成，装出来的仍是旧版。
+   */
+  {
+    const page = readText('build/license.txt')
+    const missing = [
+      ['用户协议正文', page.includes('一、协议的订立与接受')],
+      ['隐私政策正文', page.includes('我们默认不收集什么')],
+      ['访问日志说明', page.includes('访问日志')],
+      ['生效版本', page.includes(LEGAL_EFFECTIVE)],
+    ].filter(([, ok]) => !ok)
+    check(
+      '安装器许可页是两份协议的全文，且与源码同一版本',
+      missing.length === 0,
+      missing.map(([name]) => name).join(' / ') + '（重新跑 node tools/build-license.mjs）',
+    )
+  }
+
+  /*
    * 许可清单的斑马纹必须按「行」算。
    *
    * 两列网格是行优先填充，`nth-child(odd)` 命中的永远是**左列** —— 左列整片有底色、
@@ -6554,7 +6577,7 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
   check(
     '侧栏落到底、底栏缩回右半边',
     /\.editor \{[^}]*grid-template-columns: auto minmax\(0, 1fr\)/s.test(workSrc) &&
-      /:deep\(\.filetree\) \{[^}]*grid-row: 1 \/ span 2/s.test(workSrc) &&
+      /\.editor__tree \{[^}]*grid-row: 1 \/ span 2/s.test(workSrc) &&
       /\.editor__foot \{[^}]*grid-column: 2/s.test(workSrc),
     '一行「当前项目」的数字铺满全宽，会被读成全局',
   )
@@ -7424,10 +7447,13 @@ const OPT: PunctuationOptions = { zh: 'strip-split', en: 'keep' }
   )
 
   const treeSrc = readSource('src/components/FileTree.vue')
+  const toolButtons = (treeSrc.match(/class="filetree__tool\b/g) ?? []).length
   check(
-    '侧栏三个工具按钮等距',
-    !/filetree__tool--end/.test(treeSrc) && /\.filetree__tools \{[\s\S]{0,140}gap: 2px/.test(treeSrc),
-    '一排图标里只要有一格间距不同，眼睛先看到的就是那处不齐',
+    '项目操作仍是三个等距按钮，收起按钮单独靠右',
+    toolButtons === 4 &&
+      /\.filetree__tools \{[\s\S]{0,140}gap: 2px/.test(treeSrc) &&
+      /\.filetree__tool--end \{\s*margin-left: auto;?\s*\}/.test(treeSrc),
+    '前三个是对项目做什么，靠右那个是对这一列做什么，混在一起会被当成同一类',
   )
 
   /* ---- 游标键盘微调（2026-11-18） ---- */
