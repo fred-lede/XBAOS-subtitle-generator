@@ -57,9 +57,14 @@ else
     rm -rf "$THIRD_PARTY/whisper.cpp" "$THIRD_PARTY/whisper.cpp-$WHISPER_VERSION"
     tar -xzf "$TARBALL" -C "$THIRD_PARTY"
 
-    # 归档解出来的目录名带版本号，统一成 whisper.cpp 方便引用
+    # 归档解出来的目录名带版本号，统一成 whisper.cpp 方便引用。
+    # GitHub 归档目录不带 tag 的前导 v（tag v1.9.4 → whisper.cpp-1.9.4），
+    # 两种命名都要认，否则 mv 永远不执行，后面 CMake 找不到源码。
     if [ -d "$THIRD_PARTY/whisper.cpp-$WHISPER_VERSION" ]; then
         mv "$THIRD_PARTY/whisper.cpp-$WHISPER_VERSION" "$THIRD_PARTY/whisper.cpp"
+    fi
+    if [ -d "$THIRD_PARTY/whisper.cpp-${WHISPER_VERSION#v}" ]; then
+        mv "$THIRD_PARTY/whisper.cpp-${WHISPER_VERSION#v}" "$THIRD_PARTY/whisper.cpp"
     fi
     echo "  完成：$THIRD_PARTY/whisper.cpp"
 fi

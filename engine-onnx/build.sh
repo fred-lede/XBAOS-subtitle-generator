@@ -50,6 +50,15 @@ if [ "$(uname -s)" = "Darwin" ]; then
     fi
     cmake -S engine-onnx -B "$BUILD_DIR" -G Ninja -DCMAKE_BUILD_TYPE=Release
     cmake --build "$BUILD_DIR"
+    # 打包态把 exe 与两个 dylib 拷进同一个 resources/engine/，但 macOS 没有
+    # $ORIGIN 兜底 —— 构建期的绝对 rpath 在用户机器上必然失效（dyld 只认
+    # rpath 列表）。补一条 @executable_path，让 exe 能找到同目录的 dylib，
+    # 再 ad-hoc 重签（install_name_tool 会破坏链接器自动加的签名）。
+    # libsherpa-onnx-c-api.dylib 自带 @loader_path，无需处理。
+    if command -v install_name_tool > /dev/null 2>&1; then
+        install_name_tool -add_rpath @executable_path "$BUILD_DIR/bin/xbaos-engine-asr" 2>/dev/null || true
+        codesign --force --sign - "$BUILD_DIR/bin/xbaos-engine-asr" 2>/dev/null || true
+    fi
 else
     # Windows（Git Bash）：载入 MSVC / CMake / Ninja 环境
     # shellcheck disable=SC1091
